@@ -13,7 +13,7 @@
 жёлтая рамка на ней — текущая область просмотра.
 
 Поддерживаемые элементы: cells, walls, visibleCells, visibleWalls, mice, enemy, cheese, coins,
-boots, belts, armors, caps, bags, traps, trapEvents, moves.
+boots, belts, armors, caps, bags, traps, trapEvents, moves, remembered.
 """
 
 import json
@@ -267,12 +267,20 @@ class MapViewer(tk.Tk):
         return True
 
     def _objects_of(self, kind):
+        if kind == "remembered":
+            return [dict(sighting, field=field)
+                    for field, sightings in self.data.get("remembered", {}).items()
+                    for sighting in sightings]
         key = {"mouse": "mice", "bag": "bags", "trap": "traps",
                "trapEvent": "trapEvents"}.get(kind, kind)
         return self.data.get(key, [])
 
     @staticmethod
     def _selection_key(kind, obj):
+        if kind == "remembered":
+            entity = obj["entity"]
+            entity_id = entity.get("id") if isinstance(entity, dict) else None
+            return obj["field"], entity_id if entity_id is not None else tuple(obj["position"])
         if kind in ("mouse", "enemy"):
             return obj["id"]
         if kind in ("bag", "trap", "trapEvent"):
@@ -311,7 +319,8 @@ class MapViewer(tk.Tk):
                   + [t["position"] for t in d.get("trapEvents", [])]
                   + [mv["position"] for mv in d.get("moves", [])]
                   + [p[:2] for key in ("cheese", "coins") for p in d.get(key, [])]
-                  + [p for key in EQUIP_KINDS for p in d.get(key, [])])
+                  + [p for key in EQUIP_KINDS for p in d.get(key, [])]
+                  + [obj["position"] for obj in self._objects_of("remembered")])
         if not points:
             return None
         xs, ys = zip(*points)
@@ -395,6 +404,7 @@ class MapViewer(tk.Tk):
                 self._draw_moves(m, kind, rect, size)
                 self._draw_actor(m, kind, i, rect, size)
 
+        self._draw_remembered(rect, size)
         self._draw_minimap(w, h, bounds, visible_cells, visible_walls)
 
     def _draw_minimap(self, w, h, bounds, visible_cells, visible_walls):
@@ -456,6 +466,33 @@ class MapViewer(tk.Tk):
                 items.append(c.create_text(cx, cy, text=str(i + 1), fill="white",
                                            font=("Helvetica", max(6, int(r)), "bold")))
             self._register_hit("mouse", m, *items)
+
+    def _draw_remembered(self, rect, size):
+        labels = {"enemy": "В", "coins": "М", "cheese": "С", "bags": "Д", "traps": "Л"}
+        labels.update({key: letter for key, (letter, _, _) in EQUIP_KINDS.items()})
+        by_position = {}
+        for obj in self._objects_of("remembered"):
+            by_position.setdefault(tuple(obj["position"]), []).append(obj)
+        for position, objects in by_position.items():
+            x0, y0, x1, y1 = rect(*position)
+            width = (x1 - x0) / len(objects)
+            for index, obj in enumerate(objects):
+                left = x0 + index * width
+                selected = (self.selected and self.selected[0] == "remembered"
+                            and self._selection_key(*self.selected)
+                            == self._selection_key("remembered", obj))
+                color = TEXT if selected else "#9ba0b6"
+                frame = self.canvas.create_rectangle(
+                    left + width * 0.1, y0 + size * 0.25,
+                    left + width * 0.9, y1 - size * 0.10,
+                    fill=REMEMBERED_FLOOR, outline=color, dash=(3, 2),
+                )
+                label = self.canvas.create_text(
+                    left + width / 2, y0 + size * 0.575,
+                    text=labels.get(obj["field"], "?") + "?", fill=color,
+                    font=("Helvetica", max(6, int(min(width, size) * 0.24))),
+                )
+                self._register_hit("remembered", obj, frame, label)
 
     def _draw_actor(self, m, kind, index, rect, size):
         c = self.canvas
@@ -684,10 +721,15 @@ class MapViewer(tk.Tk):
         self.details.config(state="disabled")
 
     def _details_text(self, kind, obj):
+        if kind == "remembered":
+            field = obj["field"]
+            entity_kind = {"bags": "bag", "traps": "trap"}.get(field, field)
+            return (f"Последнее наблюдение на ходу {obj['lastSeenTurn']}\n\n"
+                    + self._details_text(entity_kind, obj["entity"]))
         if kind in ("mouse", "enemy"):
             m = obj
-            pocket = m.get("pocket", {})
-            equip = m.get("equipment", {})
+            pocket = m.get("pocket") or {}
+            equip = m.get("equipment") or {}
             text = (f"{'Своя мышь' if kind == 'mouse' else 'Вражеская мышь'}\n"
                     f"id: {m['id']}\n"
                     f"позиция: {tuple(m['position'])}\n"
