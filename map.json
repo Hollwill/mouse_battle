@@ -1,0 +1,157 @@
+{
+  "armors": [
+    [
+      0,
+      0
+    ]
+  ],
+  "bags": [
+    {
+      "armor": 0,
+      "belt": 0,
+      "boots": 0,
+      "cheese": 0,
+      "coins": 0,
+      "position": [
+        0,
+        0
+      ]
+    }
+  ],
+  "belts": [
+    [
+      0,
+      0
+    ]
+  ],
+  "boots": [
+    [
+      0,
+      0
+    ]
+  ],
+  "caps": [
+    [
+      0,
+      0
+    ]
+  ],
+  "cells": [
+    [
+      0,
+      0
+    ]
+  ],
+  "cheese": [
+    [
+      0,
+      0,
+      0
+    ]
+  ],
+  "coins": [
+    [
+      0,
+      0,
+      0
+    ]
+  ],
+  "enemy": [
+    {
+      "dashCooldown": 0,
+      "equipment": {
+        "armor": 0,
+        "belt": 0,
+        "boots": 0,
+        "cap": 0
+      },
+      "facing": "up",
+      "hp": 0,
+      "id": "string",
+      "immunityTurns": 0,
+      "pocket": {
+        "cheese": 0,
+        "coins": 0
+      },
+      "position": [
+        0,
+        0
+      ],
+      "seenBy": [
+        "string"
+      ],
+      "speed": 0,
+      "teamId": "string"
+    }
+  ],
+  "mice": [
+    {
+      "dashCooldown": 0,
+      "equipment": {
+        "armor": 0,
+        "belt": 0,
+        "boots": 0,
+        "cap": 0
+      },
+      "facing": "up",
+      "hp": 0,
+      "id": "string",
+      "immunityTurns": 0,
+      "pocket": {
+        "cheese": 0,
+        "coins": 0
+      },
+      "position": [
+        0,
+        0
+      ],
+      "speed": 0
+    }
+  ],
+  "moves": [
+    {
+      "action": "move",
+      "alive": true,
+      "completed": true,
+      "facing": "string",
+      "mouseId": "string",
+      "position": [
+        0,
+        0
+      ],
+      "reason": "string",
+      "requested": 0,
+      "steps": 0
+    }
+  ],
+  "nextTurnIn": 0,
+  "roundId": "7-3f9a1c",
+  "trapEvents": [
+    {
+      "mouseId": "string",
+      "position": [
+        0,
+        0
+      ],
+      "type": "string"
+    }
+  ],
+  "traps": [
+    {
+      "active": true,
+      "facing": "string",
+      "position": [
+        0,
+        0
+      ],
+      "type": "string"
+    }
+  ],
+  "turnNo": 0,
+  "walls": [
+    [
+      0,
+      0
+    ]
+  ]
+}

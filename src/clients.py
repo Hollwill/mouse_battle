@@ -63,7 +63,10 @@ class DatsEscapeClient:
             self._connection.close()
 
     def get_arena(self) -> ArenaResponse:
-        return ArenaResponse.model_validate_json(self._request("GET", "/api/arena"))
+        response = self._request("GET", "/api/arena")
+        with open("map.json", "wb") as f:
+            f.write(response)
+        return ArenaResponse.model_validate_json(response)
 
     def move(
         self,

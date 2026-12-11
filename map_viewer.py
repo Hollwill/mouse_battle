@@ -1,7 +1,8 @@
 """Графический просмотрщик карты из map.json (снимок раунда игры).
 
 Запуск: python map_viewer.py [путь_к_json]
-Клавиша F5 или кнопка «Обновить» — перечитать файл (можно следить за игрой вживую).
+Карта автообновляется каждые 0.5 с; при ошибке чтения файла повтор через 0.1 с.
+Клавиша F5 или кнопка «Обновить» — перечитать файл немедленно.
 
 Поддерживаемые элементы: cells, walls, mice, enemy, cheese, coins,
 boots, belts, armors, caps, bags, traps, trapEvents, moves.
@@ -26,6 +27,9 @@ EQUIP_KINDS = {
     "armors": ("Д", "#607d8b", "доспех"),
     "caps": ("К", "#8e44ad", "кепка"),
 }
+
+AUTO_REFRESH_MS = 500
+RETRY_MS = 100
 
 BG = "#1e1e2e"
 FLOOR = "#ffffff"
@@ -66,6 +70,7 @@ class MapViewer(tk.Tk):
         self.canvas.bind("<Configure>", lambda _e: self.draw())
         self.canvas.bind("<Button-1>", self.on_click)
         self.reload()
+        self.after(AUTO_REFRESH_MS, self._auto_refresh)
 
     def _build_ui(self):
         toolbar = tk.Frame(self, bg=BG)
@@ -98,13 +103,17 @@ class MapViewer(tk.Tk):
 
     # ---------- данные ----------
 
-    def reload(self):
+    def _auto_refresh(self):
+        ok = self.reload()
+        self.after(AUTO_REFRESH_MS if ok else RETRY_MS, self._auto_refresh)
+
+    def reload(self) -> bool:
         try:
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
             self.status.config(text=f"Ошибка чтения {self.path.name}: {e}")
-            return
-        d = self.data
+            return False
+        d = data
         status = (f"Раунд {d.get('roundId', '?')}   ход {d.get('turnNo', '?')}   "
                   f"следующий ход через {d.get('nextTurnIn', '?')} c   "
                   f"мышей: {len(d.get('mice', []))}")
@@ -112,7 +121,11 @@ class MapViewer(tk.Tk):
             status += f"   врагов: {len(d['enemy'])}"
         if d.get("traps"):
             status += f"   ловушек: {len(d['traps'])}"
-        self.status.config(text=status)
+        self.status.config(text=status)  # в т.ч. сбрасывает сообщение об ошибке
+        if data == self.data:
+            return True  # ничего не изменилось — не перерисовываем
+        prev_selection = self.selected
+        self.data = data
 
         self._list_entries = ([("mouse", m) for m in d.get("mice", [])]
                               + [("enemy", e) for e in d.get("enemy", [])])
@@ -121,9 +134,41 @@ class MapViewer(tk.Tk):
             x, y = m["position"]
             name = "Мышь" if kind == "mouse" else "Враг"
             self.mouse_list.insert("end", f"{name}  ({x}, {y})  hp {m['hp']}")
-        self.selected = None
-        self.show_details(None)
+        self.selected = self._find_previous(prev_selection)
+        if self.selected and self.selected[0] in ("mouse", "enemy"):
+            idx = next(i for i, (k, o) in enumerate(self._list_entries)
+                       if k == self.selected[0] and o is self.selected[1])
+            self.mouse_list.selection_set(idx)
+            self.mouse_list.see(idx)
+        self.show_details(self.selected)
         self.draw()
+        return True
+
+    def _objects_of(self, kind):
+        key = {"mouse": "mice", "bag": "bags", "trap": "traps",
+               "trapEvent": "trapEvents"}.get(kind, kind)
+        return self.data.get(key, [])
+
+    @staticmethod
+    def _selection_key(kind, obj):
+        if kind in ("mouse", "enemy"):
+            return obj["id"]
+        if kind in ("bag", "trap", "trapEvent"):
+            return tuple(obj["position"])
+        if kind in ("cheese", "coins"):
+            return tuple(obj[:2])
+        return tuple(obj)
+
+    def _find_previous(self, prev):
+        # сохраняем выбранный объект между автообновлениями, если он ещё на карте
+        if prev is None:
+            return None
+        kind, obj = prev
+        key = self._selection_key(kind, obj)
+        for candidate in self._objects_of(kind):
+            if self._selection_key(kind, candidate) == key:
+                return kind, candidate
+        return None
 
     def _actor_color(self, kind, obj):
         actors = self.data.get("mice", []) if kind == "mouse" else self.data.get("enemy", [])
