@@ -44,6 +44,21 @@ def _bfs(
     return dist, parent
 
 
+def _multi_source_dist(
+    sources: set[Coordinate], passable: frozenset[Coordinate] | set[Coordinate]
+) -> dict[Coordinate, int]:
+    """Path distance from every known cell to the nearest source mouse."""
+    dist = {source: 0 for source in sources}
+    queue = deque(sources)
+    while queue:
+        cell = queue.popleft()
+        for nxt in _neighbors(cell):
+            if nxt in passable and nxt not in dist:
+                dist[nxt] = dist[cell] + 1
+                queue.append(nxt)
+    return dist
+
+
 def _path_to(
     parent: dict[Coordinate, Coordinate], start: Coordinate, target: Coordinate
 ) -> tuple[Coordinate, ...]:
@@ -71,38 +86,72 @@ def _frontier_anchors(
 class ExploreStrategy(Strategy):
     """Fan the squad out over the map; detour for coins reachable this turn.
 
-    Stateless between turns: everything comes from the arena and ArenaMap,
-    so it survives respawns and round changes without a reset.
+    Keeps per-round state: last turn's paths and cells learned to be blocked
+    (walls or spawn zones the server refused to enter). Reset on round change.
     """
 
+    def __init__(self) -> None:
+        self._round_id: str | None = None
+        self._blocked: set[Coordinate] = set()
+        self._last_paths: dict[str, tuple[Coordinate, ...]] = {}
+
     def decide(self, arena: ArenaResponse, arena_map: ArenaMap) -> list[MouseCommand]:
+        if arena.round_id != self._round_id:
+            self._round_id = arena.round_id
+            self._blocked.clear()
+            self._last_paths.clear()
         if not arena.mice:
             return []
         known = arena_map.cells
         walls = arena_map.walls
-        frontier = _frontier_anchors(known, walls)
+        stuck = self._learn_blocked(arena)
+        blocked = self._blocked
+        frontier = _frontier_anchors(known, walls | blocked)
         coins = [(cell, amount) for cell, amount in self._visible_coins(arena)]
-        positions = {mouse.position for mouse in arena.mice}
+        # Источники расхождения: где другие мыши сейчас и куда уже направлены.
+        sources = {mouse.position for mouse in arena.mice}
         # Резервируем только уже выбранные конечные клетки и клетки мышей, которые
         # остаются на месте: движущаяся мышь освобождает свою стартовую клетку.
         reserved: set[Coordinate] = set()
         commands: list[MouseCommand] = []
         for mouse in arena.mice:
             speed = mouse.speed or _BASE_SPEED
-            dist, parent = _bfs(mouse.position, known | {mouse.position})
+            passable = (known - blocked) | {mouse.position}
+            dist, parent = _bfs(mouse.position, passable)
+            spread_dist = _multi_source_dist(sources - {mouse.position}, passable)
             command = self._plan_mouse(
-                mouse, speed, dist, parent, frontier, coins, reserved, positions, known, walls
+                mouse, speed, dist, parent, frontier, coins, reserved, spread_dist,
+                known, walls, mouse.id in stuck,
             )
             if command is not None and command.path:
                 validate_path(mouse.position, command.path, speed)
                 reserved.add(command.path[-1])
+                sources.discard(mouse.position)
+                end = command.path[-1]
+                anchor = command.path[-2] if len(command.path) > 1 else mouse.position
+                sources.add(end if end in known else anchor)
                 commands.append(command)
             else:
                 # Мышь ждёт или поворачивает — её клетка остаётся занятой.
                 reserved.add(mouse.position)
                 if command is not None:
                     commands.append(command)
+        self._last_paths = {c.mouse_id: c.path for c in commands if c.path}
         return commands
+
+    def _learn_blocked(self, arena: ArenaResponse) -> set[str]:
+        """From last turn's results, learn blocked cells and find mice that never moved."""
+        stuck: set[str] = set()
+        for move in arena.moves:
+            path = self._last_paths.get(move.mouse_id)
+            if not path:
+                continue
+            if move.steps < len(path):
+                # Клетка, в которую сервер не пустил: стена или вход в спавн.
+                self._blocked.add(path[move.steps])
+            if move.steps == 0:
+                stuck.add(move.mouse_id)
+        return stuck
 
     @staticmethod
     def _visible_coins(arena: ArenaResponse) -> list[tuple[Coordinate, int]]:
@@ -121,19 +170,24 @@ class ExploreStrategy(Strategy):
         frontier: dict[Coordinate, list[Coordinate]],
         coins: list[tuple[Coordinate, int]],
         reserved: set[Coordinate],
-        positions: set[Coordinate],
+        spread_dist: dict[Coordinate, int],
         known: frozenset[Coordinate],
         walls: frozenset[Coordinate],
+        stuck: bool = False,
     ) -> MouseCommand | None:
         coin_path = self._coin_path(mouse, speed, dist, parent, coins, reserved)
         if coin_path is not None:
             return MouseCommand(mouse.id, path=coin_path)
 
-        for anchor, step in self._ranked_frontier(mouse, dist, frontier, reserved, positions):
+        for anchor, step in self._ranked_frontier(dist, frontier, reserved, spread_dist):
             path = (_path_to(parent, mouse.position, anchor) + (step,))[:speed]
             # Обрезка до speed может свести путь на занятую клетку — берём следующую цель.
             if path[-1] in reserved:
                 continue
+            if stuck and path[-1] not in known:
+                # Мышь не сдвинулась в прошлый ход: гарантируем движение по заведомо
+                # проходимой клетке, отбросив последний шаг в неизвестность.
+                path = path[:-1] or (step,)
             return MouseCommand(mouse.id, path=path)
 
         facing = self._scan_facing(mouse, known, walls)
@@ -165,13 +219,11 @@ class ExploreStrategy(Strategy):
 
     @staticmethod
     def _ranked_frontier(
-        mouse: Mouse,
         dist: dict[Coordinate, int],
         frontier: dict[Coordinate, list[Coordinate]],
         reserved: set[Coordinate],
-        positions: set[Coordinate],
+        spread_dist: dict[Coordinate, int],
     ) -> list[tuple[Coordinate, Coordinate]]:
-        occupied = (reserved | positions) - {mouse.position}
         ranked: list[tuple[tuple[float, int, Coordinate], tuple[Coordinate, Coordinate]]] = []
         for step, anchors in frontier.items():
             if step in reserved:
@@ -181,10 +233,9 @@ class ExploreStrategy(Strategy):
                 continue
             anchor = min(reachable, key=lambda a: dist[a])
             cost = dist[anchor] + 1
-            spread = min(
-                (abs(step.x - other.x) + abs(step.y - other.y) for other in occupied),
-                default=0,
-            )
+            # Близость к другим мышам — по длине пути, а не по прямой:
+            # в лабиринте соседние коридоры ведут в разные ветки.
+            spread = spread_dist.get(anchor, 0) + 1
             key = (-(_SPREAD_WEIGHT * spread - cost), cost, step)
             ranked.append((key, (anchor, step)))
         ranked.sort(key=lambda item: item[0])
