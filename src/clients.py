@@ -8,8 +8,13 @@ from threading import Lock
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
+from .schemas import ArenaResponse, LogEntry, MoveResponse, RoundsResponse
+
 TEST_SERVER = "https://games-test.datsteam.dev"
 PRODUCTION_SERVER = "https://games.datsteam.dev"
+_LOG_ENTRIES = TypeAdapter(list[LogEntry])
 
 
 class DatsEscapeAPIError(Exception):
@@ -57,8 +62,8 @@ class DatsEscapeClient:
         with self._lock:
             self._connection.close()
 
-    def get_arena(self) -> dict[str, Any]:
-        return self._request("GET", "/api/arena")
+    def get_arena(self) -> ArenaResponse:
+        return ArenaResponse.model_validate_json(self._request("GET", "/api/arena"))
 
     def move(
         self,
@@ -67,20 +72,20 @@ class DatsEscapeClient:
         mice: Sequence[Mapping[str, Any]] = (),
         *,
         recall: bool = False,
-    ) -> dict[str, Any]:
+    ) -> MoveResponse:
         """Submit commands using the round and turn from the arena snapshot."""
         payload = {"roundId": round_id, "turnNo": turn_no, "mice": list(mice)}
         if recall:
             payload["recall"] = True
-        return self._request("POST", "/api/move", payload)
+        return MoveResponse.model_validate_json(self._request("POST", "/api/move", payload))
 
-    def get_logs(self) -> list[dict[str, str]]:
-        return self._request("GET", "/api/logs")
+    def get_logs(self) -> list[LogEntry]:
+        return _LOG_ENTRIES.validate_json(self._request("GET", "/api/logs"))
 
-    def get_rounds(self) -> dict[str, Any]:
-        return self._request("GET", "/api/rounds")
+    def get_rounds(self) -> RoundsResponse:
+        return RoundsResponse.model_validate_json(self._request("GET", "/api/rounds"))
 
-    def _request(self, method: str, path: str, payload: Any = None) -> Any:
+    def _request(self, method: str, path: str, payload: Any = None) -> bytes:
         headers = self._headers.copy()
         body = None
         if payload is not None:
@@ -104,7 +109,7 @@ class DatsEscapeClient:
                 error_payload = raw_body.decode("utf-8", errors="replace")
             raise DatsEscapeAPIError(response.status, error_payload)
 
-        return json.loads(raw_body)
+        return raw_body
 
     def _wait_for_request_slot(self) -> None:
         while len(self._request_starts) == self._request_starts.maxlen:

@@ -4,8 +4,9 @@
 
 ## Состояние проекта
 
-- Python 3.14 или новее. В `pyproject.toml` пока нет внешних зависимостей.
+- Python 3.14 или новее. В `pyproject.toml` объявлена зависимость от Pydantic 2.
 - `src/clients.py` содержит синхронный `DatsEscapeClient` с переиспользованием HTTP-соединения, ограничением частоты запросов и исключением `DatsEscapeAPIError`.
+- `src/api_models.py` содержит модели ответов. В Python используй атрибуты в snake_case, например `arena.round_id` и `arena.turn_no`. Для записи снимков в формате API используй `arena.model_dump(mode="json", by_alias=True)`.
 - `src/domain/` и `src/commands/` пока содержат только файлы инициализации пакетов. `main.py` содержит шаблон PyCharm и пока не запускает бота.
 - `scripts/visualize_arena.py` — заготовка визуализации. `.env.example` перечисляет `DATS_TOKEN` и `DATS_BASE_URL`. Клиент принимает токен и URL через конструктор.
 
