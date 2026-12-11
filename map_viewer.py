@@ -1,4 +1,4 @@
-"""Графический просмотрщик карты из map.json (снимок раунда игры).
+"""Графический просмотрщик карты из local/map.json (снимок раунда игры).
 
 Запуск: python map_viewer.py [путь_к_json]
 Карта автообновляется каждые 0.5 с; при ошибке чтения файла повтор через 0.1 с.
@@ -8,7 +8,7 @@
 сдвиг карты, «Сброс вида» — вернуть исходный вид.
 Кнопка «Сохранить дамп» записывает текущий снимок в папку local/.
 
-Поддерживаемые элементы: cells, walls, mice, enemy, cheese, coins,
+Поддерживаемые элементы: cells, walls, visibleCells, visibleWalls, mice, enemy, cheese, coins,
 boots, belts, armors, caps, bags, traps, trapEvents, moves.
 """
 
@@ -19,8 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import ttk
 
-DEFAULT_MAP = Path(__file__).with_name("map.json")
 LOCAL_DIR = Path(__file__).with_name("local")
+DEFAULT_MAP = LOCAL_DIR / "map.json"
 ROUND_METADATA_KEYS = {"roundId", "turnNo", "nextTurnIn"}
 
 MOUSE_COLORS = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6",
@@ -43,13 +43,17 @@ DRAG_THRESHOLD_PX = 3
 
 BG = "#1e1e2e"
 FLOOR = "#ffffff"
+REMEMBERED_FLOOR = "#aeb3bd"
 FLOOR_LINE = "#c8c8d0"
 WALL = "#000000"
+REMEMBERED_WALL = "#494d59"
 WALL_EDGE = "#000000"
 TEXT = "#e0e0e8"
 
 LEGEND = (
     "Легенда:\n"
+    "белый пол и чёрные стены — текущий обзор\n"
+    "серый пол и стены — вне обзора\n"
     "круг с номером — своя мышь\n"
     "квадрат В# — вражеская мышь\n"
     "жёлтый треугольник — сыр (число рядом)\n"
@@ -268,6 +272,8 @@ class MapViewer(tk.Tk):
                   + [mv["position"] for mv in d.get("moves", [])]
                   + [p[:2] for key in ("cheese", "coins") for p in d.get(key, [])]
                   + [p for key in EQUIP_KINDS for p in d.get(key, [])])
+        if not points:
+            return None
         xs, ys = zip(*points)
         return min(xs) - 1, min(ys) - 1, max(xs) + 1, max(ys) + 1
 
@@ -293,7 +299,12 @@ class MapViewer(tk.Tk):
             c.create_text(w / 2, h / 2, text="Раунд завершен", fill=TEXT,
                           font=("Helvetica", 24, "bold"))
             return
-        x0, y0, x1, y1 = self._bounds()
+        bounds = self._bounds()
+        if bounds is None:
+            c.create_text(w / 2, h / 2, text="Нет данных о карте", fill=TEXT,
+                          font=("Helvetica", 24, "bold"))
+            return
+        x0, y0, x1, y1 = bounds
         cols, rows = x1 - x0 + 1, y1 - y0 + 1
         size = min(w / cols, h / rows) * self.zoom
         ox = (w - size * cols) / 2 + self.pan_x
@@ -304,15 +315,21 @@ class MapViewer(tk.Tk):
             px, py = ox + (x - x0) * size, oy + (y - y0) * size
             return px, py, px + size, py + size
 
-        for x, y in self.data.get("cells", []):
-            c.create_rectangle(*rect(x, y), fill=FLOOR, outline=FLOOR_LINE)
-        for x, y in self.data.get("walls", []):
-            c.create_rectangle(*rect(x, y), fill=WALL, outline=WALL_EDGE)
+        cells = self.data.get("cells", [])
+        walls = self.data.get("walls", [])
+        visible_cells = {tuple(point) for point in self.data.get("visibleCells", cells)}
+        visible_walls = {tuple(point) for point in self.data.get("visibleWalls", walls)}
+        for x, y in cells:
+            fill = FLOOR if (x, y) in visible_cells else REMEMBERED_FLOOR
+            c.create_rectangle(*rect(x, y), fill=fill, outline=FLOOR_LINE)
+        for x, y in walls:
+            fill = WALL if (x, y) in visible_walls else REMEMBERED_WALL
+            c.create_rectangle(*rect(x, y), fill=fill, outline=WALL_EDGE)
 
         # подписи координат, если клетки достаточно крупные
         if size >= 34:
-            wall_set = {tuple(p) for p in self.data.get("walls", [])}
-            for x, y in self.data.get("cells", []) + self.data.get("walls", []):
+            wall_set = {tuple(p) for p in walls}
+            for x, y in cells + walls:
                 px, py, _, _ = rect(x, y)
                 on_wall = (x, y) in wall_set
                 c.create_text(px + 4, py + 3, anchor="nw", text=f"{x},{y}",

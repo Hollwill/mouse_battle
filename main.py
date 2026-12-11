@@ -9,12 +9,15 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.clients import TEST_SERVER, DatsEscapeAPIError, DatsEscapeClient
+from src.domain.arena_map import ArenaMap, write_map_snapshot
 
 logger = logging.getLogger(__name__)
+MAP_PATH = Path(__file__).with_name("local") / "map.json"
 
 
 def run_loop(client: DatsEscapeClient) -> None:
     last_turn: tuple[str, int] | None = None
+    arena_map = ArenaMap()
 
     while True:
         try:
@@ -32,6 +35,7 @@ def run_loop(client: DatsEscapeClient) -> None:
 
         turn = (arena.round_id, arena.turn_no)
         if turn != last_turn:
+            write_map_snapshot(MAP_PATH, arena_map.update(arena))
             logger.info(
                 "Раунд %s, ход %d | мышей %d, видимых соперников %d, "
                 "видимых клеток %d, стен %d, монет на карте в обзоре %d",

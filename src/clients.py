@@ -4,7 +4,6 @@ import json
 import time
 from collections import deque
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
-from pathlib import Path
 from threading import Lock
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -64,12 +63,7 @@ class DatsEscapeClient:
             self._connection.close()
 
     def get_arena(self) -> ArenaResponse:
-        response = self._request("GET", "/api/arena")
-        if response:
-            snapshot_path = Path("local/map.json")
-            snapshot_path.parent.mkdir(exist_ok=True)
-            snapshot_path.write_bytes(response)
-        return ArenaResponse.model_validate_json(response)
+        return ArenaResponse.model_validate_json(self._request("GET", "/api/arena"))
 
     def move(
         self,
