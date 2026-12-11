@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from src.clients import TEST_SERVER, DatsEscapeAPIError, DatsEscapeClient
 from src.commands import MouseCommand
 from src.domain.arena_map import ArenaMap, write_map_snapshot
+from src.domain.mouse_logs import MouseLogs
 from src.schemas import ArenaResponse
 from src.strategies import ExploreStrategy
 
@@ -20,6 +21,7 @@ MAP_PATH = Path(__file__).with_name("local") / "map.json"
 
 def run_loop(client: DatsEscapeClient) -> None:
     last_turn: tuple[str, int] | None = None
+    mouse_logs = MouseLogs(client)
     arena_map = ArenaMap()
     strategy = ExploreStrategy()
 
@@ -37,12 +39,15 @@ def run_loop(client: DatsEscapeClient) -> None:
             time.sleep(2)
             continue
 
+        received_at = time.monotonic()
         turn = (arena.round_id, arena.turn_no)
         if turn != last_turn:
-            write_map_snapshot(MAP_PATH, arena_map.update(arena))
+            snapshot = arena_map.update(arena)
             commands = strategy.decide(arena, arena_map)
             if commands:
                 _send_commands(client, arena, commands)
+            snapshot.update(mouse_logs.update(arena.round_id))
+            write_map_snapshot(MAP_PATH, snapshot)
             logger.info(
                 "Раунд %s, ход %d | мышей %d, видимых соперников %d, "
                 "видимых клеток %d, стен %d, монет на карте в обзоре %d",
@@ -56,7 +61,7 @@ def run_loop(client: DatsEscapeClient) -> None:
             )
             last_turn = turn
 
-        time.sleep(max(0.1, arena.next_turn_in))
+        time.sleep(max(0.1, arena.next_turn_in - (time.monotonic() - received_at)))
 
 
 def _send_commands(

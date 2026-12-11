@@ -13,6 +13,7 @@
 При обновлении данных вид карты не сдвигается; смена раунда сбрасывает вид.
 Миникарта в левом нижнем углу — вся карта с крупными маркерами мышей;
 жёлтая рамка на ней — текущая область просмотра.
+Слева — журнал событий команды из /api/logs.
 
 Поддерживаемые элементы: cells, walls, visibleCells, visibleWalls, mice, enemy, cheese, coins,
 boots, belts, armors, caps, bags, traps, trapEvents, moves, remembered.
@@ -28,6 +29,11 @@ from tkinter import ttk
 LOCAL_DIR = Path(__file__).with_name("local")
 DEFAULT_MAP = LOCAL_DIR / "map.json"
 ROUND_METADATA_KEYS = {"roundId", "turnNo", "nextTurnIn"}
+MOUSE_LOG_KEYS = {"mouseLogs", "mouseLogsUnavailable"}
+
+
+def _round_ended(data: dict) -> bool:
+    return data.keys() - MOUSE_LOG_KEYS == ROUND_METADATA_KEYS
 
 MOUSE_COLORS = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6",
                 "#1abc9c", "#e84393", "#fdcb6e"]
@@ -118,6 +124,19 @@ class MapViewer(tk.Tk):
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True, padx=8, pady=8)
 
+        logs = tk.Frame(body, bg=BG, width=280)
+        logs.pack(side="left", fill="y", padx=(0, 8))
+        logs.pack_propagate(False)
+        tk.Label(logs, text="Журнал моих мышей", bg=BG, fg=TEXT,
+                 anchor="w").pack(fill="x", pady=(0, 4))
+        scrollbar = ttk.Scrollbar(logs, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        self.mouse_logs = tk.Text(logs, bg="#2a2a3d", fg=TEXT, wrap="word",
+                                  highlightthickness=0, state="disabled",
+                                  yscrollcommand=scrollbar.set)
+        self.mouse_logs.pack(fill="both", expand=True)
+        scrollbar.config(command=self.mouse_logs.yview)
+
         self.canvas = tk.Canvas(body, bg=BG, highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
 
@@ -179,11 +198,10 @@ class MapViewer(tk.Tk):
     def _autosave(self, prev_data, prev_snapshot, data, snapshot):
         if prev_snapshot is None or not prev_data:
             return
-        round_ended = (data.keys() == ROUND_METADATA_KEYS
-                       and prev_data.keys() != ROUND_METADATA_KEYS)
+        round_ended = _round_ended(data) and not _round_ended(prev_data)
         if data.get("roundId") != prev_data.get("roundId") or round_ended:
             # сохраняем последний снимок завершённого раунда, пока он не потерян
-            if prev_data.keys() == ROUND_METADATA_KEYS:
+            if _round_ended(prev_data):
                 return
             path = self._write_dump(prev_snapshot, prev_data, "_round_end")
             if path is not None:
@@ -238,6 +256,7 @@ class MapViewer(tk.Tk):
         prev_selection = self.selected
         prev_view = self._view
         self.data = data
+        self._show_mouse_logs(prev_data)
         if d.get("roundId") != prev_data.get("roundId"):
             self.zoom, self.pan_x, self.pan_y = 1.0, 0.0, 0.0
         else:
@@ -259,6 +278,27 @@ class MapViewer(tk.Tk):
         self.show_details(self.selected)
         self.draw()
         return True
+
+    def _show_mouse_logs(self, prev_data):
+        if (self.mouse_logs.index("end-1c") != "1.0"
+                and all(prev_data.get(key) == self.data.get(key) for key in MOUSE_LOG_KEYS)):
+            return
+        top, bottom = self.mouse_logs.yview()
+        lines = []
+        if self.data.get("mouseLogsUnavailable"):
+            lines.append("Не удалось обновить журнал.")
+        entries = self.data.get("mouseLogs", [])
+        lines.extend(f"{entry['time']}\n{entry['message']}" for entry in entries)
+        if not lines:
+            lines.append("Событий пока нет.")
+        self.mouse_logs.config(state="normal")
+        self.mouse_logs.delete("1.0", "end")
+        self.mouse_logs.insert("1.0", "\n\n".join(lines))
+        self.mouse_logs.config(state="disabled")
+        if bottom >= 1:
+            self.mouse_logs.see("end")
+        else:
+            self.mouse_logs.yview_moveto(top)
 
     def _keep_view(self, prev_view):
         # границы карты растут с новыми данными; компенсируем их изменение
@@ -357,7 +397,7 @@ class MapViewer(tk.Tk):
         w, h = c.winfo_width(), c.winfo_height()
         if w < 2 or h < 2:
             return
-        if self.data.keys() == ROUND_METADATA_KEYS:
+        if _round_ended(self.data):
             c.create_text(w / 2, h / 2, text="Раунд завершен", fill=TEXT,
                           font=("Helvetica", 24, "bold"))
             return
