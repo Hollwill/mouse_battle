@@ -7,6 +7,8 @@
 Колесо мыши — масштаб от точки под курсором, перетаскивание левой кнопкой —
 сдвиг карты, «Сброс вида» — вернуть исходный вид.
 Кнопка «Сохранить дамп» записывает текущий снимок в папку local/.
+Миникарта в левом нижнем углу — вся карта с крупными маркерами мышей;
+жёлтая рамка на ней — текущая область просмотра.
 
 Поддерживаемые элементы: cells, walls, visibleCells, visibleWalls, mice, enemy, cheese, coins,
 boots, belts, armors, caps, bags, traps, trapEvents, moves.
@@ -40,6 +42,9 @@ RETRY_MS = 100
 NOTICE_MS = 3000
 ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.2, 20.0, 1.15
 DRAG_THRESHOLD_PX = 3
+MINIMAP_SIZE = 180  # габарит миникарты, px
+MINIMAP_MARGIN = 10
+MINIMAP_STIPPLE = "gray75"  # лёгкая прозрачность: Tk не умеет альфу элементов
 
 BG = "#1e1e2e"
 FLOOR = "#ffffff"
@@ -62,7 +67,8 @@ LEGEND = (
     "С — сумка с добычей\n"
     "треугольник ! — ловушка (серая — неактивна)\n"
     "красная пунктирная рамка — событие ловушки\n"
-    "пунктирная стрелка — перемещение (moves)"
+    "пунктирная стрелка — перемещение (moves)\n"
+    "жёлтая рамка миникарты — текущая область просмотра"
 )
 
 
@@ -354,6 +360,68 @@ class MapViewer(tk.Tk):
             for i, m in enumerate(self.data.get(key, [])):
                 self._draw_moves(m, kind, rect, size)
                 self._draw_actor(m, kind, i, rect, size)
+
+        self._draw_minimap(w, h, bounds, visible_cells, visible_walls)
+
+    def _draw_minimap(self, w, h, bounds, visible_cells, visible_walls):
+        c = self.canvas
+        box = min(MINIMAP_SIZE, w / 3, h / 3)
+        if box < 60:
+            return
+        x0, y0, x1, y1 = bounds
+        cols, rows = x1 - x0 + 1, y1 - y0 + 1
+        pad = 6
+        scale = min((box - 2 * pad) / cols, (box - 2 * pad) / rows)
+        mw, mh = cols * scale, rows * scale
+        left, top = MINIMAP_MARGIN, h - MINIMAP_MARGIN - mh - 2 * pad
+        c.create_rectangle(left, top, left + mw + 2 * pad, top + mh + 2 * pad,
+                           fill=BG, outline="#50507a", stipple=MINIMAP_STIPPLE)
+        ox, oy = left + pad, top + pad
+
+        def mrect(x, y):
+            px, py = ox + (x - x0) * scale, oy + (y - y0) * scale
+            return px, py, px + scale, py + scale
+
+        for x, y in self.data.get("cells", []):
+            fill = FLOOR if (x, y) in visible_cells else REMEMBERED_FLOOR
+            c.create_rectangle(*mrect(x, y), fill=fill, outline="",
+                               stipple=MINIMAP_STIPPLE)
+        for x, y in self.data.get("walls", []):
+            fill = WALL if (x, y) in visible_walls else REMEMBERED_WALL
+            c.create_rectangle(*mrect(x, y), fill=fill, outline="",
+                               stipple=MINIMAP_STIPPLE)
+
+        # рамка текущей области просмотра основного вида
+        size, vox, voy = self._view[4:]
+        u0, v0 = max(x0, x0 - vox / size), max(y0, y0 - voy / size)
+        u1 = min(x1 + 1, x0 + (w - vox) / size)
+        v1 = min(y1 + 1, y0 + (h - voy) / size)
+        if u1 > u0 and v1 > v0:
+            c.create_rectangle(ox + (u0 - x0) * scale, oy + (v0 - y0) * scale,
+                               ox + (u1 - x0) * scale, oy + (v1 - y0) * scale,
+                               outline="#f1c40f", width=2)
+
+        for i, m in enumerate(self.data.get("enemy", [])):
+            px0, py0, px1, py1 = mrect(*m["position"])
+            cx, cy = (px0 + px1) / 2, (py0 + py1) / 2
+            r = scale * 0.35
+            body = c.create_rectangle(cx - r, cy - r, cx + r, cy + r,
+                                      fill=MOUSE_COLORS[i % len(MOUSE_COLORS)],
+                                      outline="#c0392b")
+            self._register_hit("enemy", m, body)
+        for i, m in enumerate(self.data.get("mice", [])):
+            px0, py0, px1, py1 = mrect(*m["position"])
+            cx, cy = (px0 + px1) / 2, (py0 + py1) / 2
+            r = max(3.5, scale * 0.9)  # крупнее масштаба, чтобы мыши не терялись
+            body = c.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                 fill=MOUSE_COLORS[i % len(MOUSE_COLORS)],
+                                 outline="#2c3e50",
+                                 width=2 if self._is_selected("mouse", m) else 1)
+            items = [body]
+            if r >= 4:
+                items.append(c.create_text(cx, cy, text=str(i + 1), fill="white",
+                                           font=("Helvetica", max(6, int(r)), "bold")))
+            self._register_hit("mouse", m, *items)
 
     def _draw_actor(self, m, kind, index, rect, size):
         c = self.canvas
