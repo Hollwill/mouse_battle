@@ -4,8 +4,8 @@
 Карта автообновляется каждые 0.5 с; при ошибке чтения файла повтор через 0.1 с.
 При ошибке обработки снимок сохраняется в error_map.json рядом с исходным файлом.
 Клавиша F5 или кнопка «Обновить» — перечитать файл немедленно.
-Колесо мыши — масштаб от точки под курсором, перетаскивание левой кнопкой —
-сдвиг карты, «Сброс вида» — вернуть исходный вид.
+Колесо мыши или прокрутка двумя пальцами — масштаб от точки под курсором.
+Перетаскивание левой кнопкой — сдвиг карты, «Сброс вида» — вернуть исходный вид.
 Кнопка «Сохранить дамп» записывает текущий снимок в папку local/.
 
 Поддерживаемые элементы: cells, walls, visibleCells, visibleWalls, mice, enemy, cheese, coins,
@@ -39,6 +39,7 @@ AUTO_REFRESH_MS = 500
 RETRY_MS = 100
 NOTICE_MS = 3000
 ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.2, 20.0, 1.15
+TOUCHPAD_UNITS_PER_ZOOM_STEP = 12
 DRAG_THRESHOLD_PX = 3
 
 BG = "#1e1e2e"
@@ -94,8 +95,13 @@ class MapViewer(tk.Tk):
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<Button-4>", self._on_wheel)  # колесо в Linux
-        self.canvas.bind("<Button-5>", self._on_wheel)
+        window_system = self.tk.call("tk", "windowingsystem")
+        self._wheel_units_per_step = 1 if tk.TkVersion < 9 and window_system == "aqua" else 120
+        if tk.TkVersion >= 9:
+            self.canvas.bind("<TouchpadScroll>", self._on_touchpad_scroll)
+        elif window_system == "x11":
+            self.canvas.bind("<Button-4>", self._on_wheel)
+            self.canvas.bind("<Button-5>", self._on_wheel)
         try:
             self.reload()
         except Exception:
@@ -526,10 +532,19 @@ class MapViewer(tk.Tk):
             self.on_click(event)  # короткий клик по-прежнему выбирает объект
 
     def _on_wheel(self, event):
+        if event.num in (4, 5):
+            steps = 1 if event.num == 4 else -1
+        else:
+            steps = event.delta / self._wheel_units_per_step
+        self._zoom_at(event.x, event.y, steps)
+
+    def _on_touchpad_scroll(self, event):
+        _, delta_y = self.tk.call("tk::PreciseScrollDeltas", event.delta)
+        self._zoom_at(event.x, event.y, delta_y / TOUCHPAD_UNITS_PER_ZOOM_STEP)
+
+    def _zoom_at(self, x, y, steps):
         if self._view is None:
             return
-        delta = event.delta or (120 if event.num == 4 else -120)
-        steps = delta / 120 if abs(delta) >= 120 else delta  # Windows ±120, macOS ±1
         zoom = min(ZOOM_MAX, max(ZOOM_MIN, self.zoom * ZOOM_STEP ** steps))
         if zoom == self.zoom:
             return
@@ -537,9 +552,9 @@ class MapViewer(tk.Tk):
         k = zoom / self.zoom
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         # точка карты под курсором остаётся на месте
-        u, v = (event.x - ox) / size, (event.y - oy) / size
-        self.pan_x = event.x - u * size * k - (w - size * k * cols) / 2
-        self.pan_y = event.y - v * size * k - (h - size * k * rows) / 2
+        u, v = (x - ox) / size, (y - oy) / size
+        self.pan_x = x - u * size * k - (w - size * k * cols) / 2
+        self.pan_y = y - v * size * k - (h - size * k * rows) / 2
         self.zoom = zoom
         self.draw()
 
