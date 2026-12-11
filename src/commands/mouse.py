@@ -16,7 +16,7 @@ def validate_path(start: Coordinate, path: tuple[Coordinate, ...], speed: int) -
         raise ValueError(f"path of {len(path)} steps exceeds speed {speed}")
     previous = start
     for cell in path:
-        if abs(cell[0] - previous[0]) + abs(cell[1] - previous[1]) != 1:
+        if abs(cell.x - previous.x) + abs(cell.y - previous.y) != 1:
             raise ValueError(f"step {previous} -> {cell} is not side-adjacent")
         previous = cell
 
@@ -38,7 +38,7 @@ class MouseCommand:
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"id": self.mouse_id}
         if self.path:
-            payload["path"] = [list(cell) for cell in self.path]
+            payload["path"] = [list(cell.as_pair()) for cell in self.path]
         if self.facing is not None:
             payload["facing"] = self.facing
         return payload

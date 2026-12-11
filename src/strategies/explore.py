@@ -11,7 +11,7 @@ _BASE_SPEED = 5
 _COIN_CAPACITY = 5  # базовый карман; пояс даёт +2, но equipment пока нетипизирован
 _SPREAD_WEIGHT = 4  # насколько важнее разойтись, чем сократить путь до границы
 _SCAN_RADIUS = 10
-_FACING_BY_STEP: dict[Coordinate, str] = {
+_FACING_BY_STEP: dict[tuple[int, int], str] = {
     (0, -1): "up",
     (0, 1): "down",
     (-1, 0): "left",
@@ -20,8 +20,12 @@ _FACING_BY_STEP: dict[Coordinate, str] = {
 
 
 def _neighbors(cell: Coordinate) -> tuple[Coordinate, ...]:
-    x, y = cell
-    return ((x, y - 1), (x, y + 1), (x - 1, y), (x + 1, y))
+    return (
+        Coordinate(cell.x, cell.y - 1),
+        Coordinate(cell.x, cell.y + 1),
+        Coordinate(cell.x - 1, cell.y),
+        Coordinate(cell.x + 1, cell.y),
+    )
 
 
 def _bfs(
@@ -102,7 +106,11 @@ class ExploreStrategy(Strategy):
 
     @staticmethod
     def _visible_coins(arena: ArenaResponse) -> list[tuple[Coordinate, int]]:
-        return [((x, y), amount) for x, y, amount in arena.coins if amount > 0]
+        return [
+            (Coordinate(stack.x, stack.y), stack.amount if stack.amount is not None else 1)
+            for stack in arena.coins
+            if stack.amount is None or stack.amount > 0
+        ]
 
     def _plan_mouse(
         self,
@@ -174,7 +182,7 @@ class ExploreStrategy(Strategy):
             anchor = min(reachable, key=lambda a: dist[a])
             cost = dist[anchor] + 1
             spread = min(
-                (abs(step[0] - x) + abs(step[1] - y) for x, y in occupied),
+                (abs(step.x - other.x) + abs(step.y - other.y) for other in occupied),
                 default=0,
             )
             key = (-(_SPREAD_WEIGHT * spread - cost), cost, step)
@@ -187,7 +195,7 @@ class ExploreStrategy(Strategy):
         mouse: Mouse, known: frozenset[Coordinate], walls: frozenset[Coordinate]
     ) -> str | None:
         """No reachable frontier: turn toward the most unknown cells to reveal more."""
-        x, y = mouse.position
+        x, y = mouse.position.x, mouse.position.y
         counts: dict[str, int] = {}
         for (dx, dy), facing in _FACING_BY_STEP.items():
             count = 0
@@ -195,7 +203,7 @@ class ExploreStrategy(Strategy):
                 for oy in range(-_SCAN_RADIUS, _SCAN_RADIUS + 1):
                     if ox * dx + oy * dy < 0:
                         continue
-                    cell = (x + ox, y + oy)
+                    cell = Coordinate(x + ox, y + oy)
                     if cell != mouse.position and cell not in known and cell not in walls:
                         count += 1
             counts[facing] = count
