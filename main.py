@@ -9,7 +9,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.clients import TEST_SERVER, DatsEscapeAPIError, DatsEscapeClient
+from src.commands import MouseCommand
 from src.domain.arena_map import ArenaMap, write_map_snapshot
+from src.schemas import ArenaResponse
+from src.strategies import ExploreStrategy
 
 logger = logging.getLogger(__name__)
 MAP_PATH = Path(__file__).with_name("local") / "map.json"
@@ -18,6 +21,7 @@ MAP_PATH = Path(__file__).with_name("local") / "map.json"
 def run_loop(client: DatsEscapeClient) -> None:
     last_turn: tuple[str, int] | None = None
     arena_map = ArenaMap()
+    strategy = ExploreStrategy()
 
     while True:
         try:
@@ -36,6 +40,9 @@ def run_loop(client: DatsEscapeClient) -> None:
         turn = (arena.round_id, arena.turn_no)
         if turn != last_turn:
             write_map_snapshot(MAP_PATH, arena_map.update(arena))
+            commands = strategy.decide(arena, arena_map)
+            if commands:
+                _send_commands(client, arena, commands)
             logger.info(
                 "Раунд %s, ход %d | мышей %d, видимых соперников %d, "
                 "видимых клеток %d, стен %d, монет на карте в обзоре %d",
@@ -50,6 +57,25 @@ def run_loop(client: DatsEscapeClient) -> None:
             last_turn = turn
 
         time.sleep(max(0.1, arena.next_turn_in))
+
+
+def _send_commands(
+    client: DatsEscapeClient, arena: ArenaResponse, commands: list[MouseCommand]
+) -> None:
+    try:
+        result = client.move(
+            arena.round_id, arena.turn_no, [command.to_payload() for command in commands]
+        )
+    except DatsEscapeAPIError as exc:
+        # Устаревший ход или отказ: новый снимок в следующей итерации пересчитает план.
+        logger.warning("Ход не принят: %s, %s", exc, exc.payload)
+        return
+    except (OSError, HTTPException) as exc:
+        # Исход запроса неизвестен — не повторяем, ждём новый снимок арены.
+        logger.warning("Ошибка отправки хода (%s), ждём новый снимок", type(exc).__name__)
+        return
+    if result.errors:
+        logger.warning("Сервер сообщил об ошибках хода: %s", result.errors)
 
 
 def main() -> int:

@@ -13,6 +13,14 @@ class ArenaMap:
         self._cells: set[Coordinate] = set()
         self._walls: set[Coordinate] = set()
 
+    @property
+    def cells(self) -> frozenset[Coordinate]:
+        return frozenset(self._cells)
+
+    @property
+    def walls(self) -> frozenset[Coordinate]:
+        return frozenset(self._walls)
+
     def update(self, arena: ArenaResponse) -> dict:
         if arena.round_id != self._round_id:
             self._round_id = arena.round_id
