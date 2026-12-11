@@ -1,0 +1,115 @@
+"""Synchronous client for the DatsEscape game API."""
+
+import json
+import time
+from collections import deque
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
+from threading import Lock
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
+
+TEST_SERVER = "https://games-test.datsteam.dev"
+PRODUCTION_SERVER = "https://games.datsteam.dev"
+
+
+class DatsEscapeAPIError(Exception):
+    """An HTTP error returned by the game server."""
+
+    def __init__(self, status: int, payload: Any) -> None:
+        self.status = status
+        self.payload = payload
+        super().__init__(f"DatsEscape API returned HTTP {status}")
+
+
+class DatsEscapeClient:
+    """Reuse one client per team token to share its three-request limit."""
+
+    def __init__(
+        self, token: str, base_url: str = TEST_SERVER, *, timeout: float = 1.0
+    ) -> None:
+        if not token.strip():
+            raise ValueError("A team token is required")
+
+        server = urlsplit(base_url)
+        if (
+            server.scheme not in {"http", "https"}
+            or not server.hostname
+            or server.username is not None
+            or server.path not in {"", "/"}
+            or server.query
+            or server.fragment
+        ):
+            raise ValueError("base_url must be an HTTP or HTTPS origin")
+
+        connection_class = HTTPSConnection if server.scheme == "https" else HTTPConnection
+        self._connection = connection_class(server.hostname, server.port, timeout=timeout)
+        self._headers = {"X-Auth-Token": token, "Accept": "application/json"}
+        self._request_starts: deque[float] = deque(maxlen=3)
+        self._lock = Lock()
+
+    def __enter__(self) -> DatsEscapeClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def get_arena(self) -> dict[str, Any]:
+        return self._request("GET", "/api/arena")
+
+    def move(
+        self,
+        round_id: str,
+        turn_no: int,
+        mice: Sequence[Mapping[str, Any]] = (),
+        *,
+        recall: bool = False,
+    ) -> dict[str, Any]:
+        """Submit commands using the round and turn from the arena snapshot."""
+        payload = {"roundId": round_id, "turnNo": turn_no, "mice": list(mice)}
+        if recall:
+            payload["recall"] = True
+        return self._request("POST", "/api/move", payload)
+
+    def get_logs(self) -> list[dict[str, str]]:
+        return self._request("GET", "/api/logs")
+
+    def get_rounds(self) -> dict[str, Any]:
+        return self._request("GET", "/api/rounds")
+
+    def _request(self, method: str, path: str, payload: Any = None) -> Any:
+        headers = self._headers.copy()
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        with self._lock:
+            self._wait_for_request_slot()
+            try:
+                self._connection.request(method, path, body=body, headers=headers)
+                response = self._connection.getresponse()
+                raw_body = response.read()
+            except (OSError, HTTPException):
+                self._connection.close()
+                raise
+
+        if not 200 <= response.status < 300:
+            try:
+                error_payload = json.loads(raw_body)
+            except (ValueError, UnicodeError):
+                error_payload = raw_body.decode("utf-8", errors="replace")
+            raise DatsEscapeAPIError(response.status, error_payload)
+
+        return json.loads(raw_body)
+
+    def _wait_for_request_slot(self) -> None:
+        while len(self._request_starts) == self._request_starts.maxlen:
+            delay = self._request_starts[0] + 1.0 - time.monotonic()
+            if delay <= 0:
+                break
+            time.sleep(delay)
+        self._request_starts.append(time.monotonic())
