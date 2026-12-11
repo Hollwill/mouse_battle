@@ -1,86 +1,21 @@
 """Explore as much of the map as possible, grabbing visible coins on the way."""
 
-from collections import deque
-
 from src.commands import MouseCommand, validate_path
 from src.domain.arena_map import ArenaMap
 from src.schemas import ArenaResponse, Coordinate, Mouse
 from src.strategies.base import Strategy
+from src.strategies.pathfinding import (
+    bfs as _bfs,
+    frontier_anchors as _frontier_anchors,
+    multi_source_dist as _multi_source_dist,
+    neighbors as _neighbors,
+    path_to as _path_to,
+    scan_facing as _scan_facing,
+)
 
 _BASE_SPEED = 5
 _COIN_CAPACITY = 5  # базовый карман; пояс даёт +2, но equipment пока нетипизирован
 _SPREAD_WEIGHT = 4  # насколько важнее разойтись, чем сократить путь до границы
-_SCAN_RADIUS = 10
-_FACING_BY_STEP: dict[tuple[int, int], str] = {
-    (0, -1): "up",
-    (0, 1): "down",
-    (-1, 0): "left",
-    (1, 0): "right",
-}
-
-
-def _neighbors(cell: Coordinate) -> tuple[Coordinate, ...]:
-    return (
-        Coordinate(cell.x, cell.y - 1),
-        Coordinate(cell.x, cell.y + 1),
-        Coordinate(cell.x - 1, cell.y),
-        Coordinate(cell.x + 1, cell.y),
-    )
-
-
-def _bfs(
-    start: Coordinate, passable: frozenset[Coordinate] | set[Coordinate]
-) -> tuple[dict[Coordinate, int], dict[Coordinate, Coordinate]]:
-    dist = {start: 0}
-    parent: dict[Coordinate, Coordinate] = {}
-    queue = deque([start])
-    while queue:
-        cell = queue.popleft()
-        for nxt in _neighbors(cell):
-            if nxt in passable and nxt not in dist:
-                dist[nxt] = dist[cell] + 1
-                parent[nxt] = cell
-                queue.append(nxt)
-    return dist, parent
-
-
-def _multi_source_dist(
-    sources: set[Coordinate], passable: frozenset[Coordinate] | set[Coordinate]
-) -> dict[Coordinate, int]:
-    """Path distance from every known cell to the nearest source mouse."""
-    dist = {source: 0 for source in sources}
-    queue = deque(sources)
-    while queue:
-        cell = queue.popleft()
-        for nxt in _neighbors(cell):
-            if nxt in passable and nxt not in dist:
-                dist[nxt] = dist[cell] + 1
-                queue.append(nxt)
-    return dist
-
-
-def _path_to(
-    parent: dict[Coordinate, Coordinate], start: Coordinate, target: Coordinate
-) -> tuple[Coordinate, ...]:
-    path: list[Coordinate] = []
-    cell = target
-    while cell != start:
-        path.append(cell)
-        cell = parent[cell]
-    path.reverse()
-    return tuple(path)
-
-
-def _frontier_anchors(
-    known: frozenset[Coordinate], walls: frozenset[Coordinate]
-) -> dict[Coordinate, list[Coordinate]]:
-    """Unknown cells at the explored boundary, mapped to their known neighbors."""
-    anchors: dict[Coordinate, list[Coordinate]] = {}
-    for cell in known:
-        for nxt in _neighbors(cell):
-            if nxt not in known and nxt not in walls:
-                anchors.setdefault(nxt, []).append(cell)
-    return anchors
 
 
 class ExploreStrategy(Strategy):
@@ -245,22 +180,4 @@ class ExploreStrategy(Strategy):
     def _scan_facing(
         mouse: Mouse, known: frozenset[Coordinate], walls: frozenset[Coordinate]
     ) -> str | None:
-        """No reachable frontier: turn toward the most unknown cells to reveal more."""
-        x, y = mouse.position.x, mouse.position.y
-        counts: dict[str, int] = {}
-        for (dx, dy), facing in _FACING_BY_STEP.items():
-            count = 0
-            for ox in range(-_SCAN_RADIUS, _SCAN_RADIUS + 1):
-                for oy in range(-_SCAN_RADIUS, _SCAN_RADIUS + 1):
-                    if ox * dx + oy * dy < 0:
-                        continue
-                    cell = Coordinate(x + ox, y + oy)
-                    if cell != mouse.position and cell not in known and cell not in walls:
-                        count += 1
-            counts[facing] = count
-        best = max(counts, key=lambda facing: counts[facing])
-        if counts[best] == 0 or best == mouse.facing:
-            return None
-        if counts.get(mouse.facing or "", 0) == counts[best]:
-            return None
-        return best
+        return _scan_facing(mouse.position, mouse.facing, known, walls)

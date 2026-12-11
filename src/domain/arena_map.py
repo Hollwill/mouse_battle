@@ -1,12 +1,25 @@
-"""Remember explored terrain and last sightings for the current round."""
+"""Remember explored terrain, traps and last sightings for the current round."""
 
 import json
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from types import MappingProxyType
+from typing import Mapping
 
-from src.schemas import ArenaResponse, Coordinate
+from src.domain.traps import ball_swept_cells
+from src.schemas import ArenaResponse, Coordinate, LogEntry
 
 TRACKED_FIELDS = ("enemy", "coins", "cheese", "boots", "belts", "armors", "caps", "bags", "traps")
+_LOG_COORDINATE = re.compile(r"\[(\d+)\s+(\d+)\]")
+
+
+@dataclass(frozen=True)
+class Sighting:
+    position: Coordinate
+    last_seen_turn: int
+    entity: dict | list
 
 
 class ArenaMap:
@@ -14,9 +27,13 @@ class ArenaMap:
         self._round_id: str | None = None
         self._cells: set[Coordinate] = set()
         self._walls: set[Coordinate] = set()
-        self._sightings: dict[str, dict[str | int | Coordinate, dict]] = {
+        self._sightings: dict[str, dict[str | int | Coordinate, Sighting]] = {
             field: {} for field in TRACKED_FIELDS
         }
+        self._traps: dict[Coordinate, int] = {}
+        self._evacuation: set[Coordinate] = set()
+        self._size: tuple[int, int] | None = None
+        self._last_log_time: str | None = None
 
     @property
     def cells(self) -> frozenset[Coordinate]:
@@ -26,8 +43,33 @@ class ArenaMap:
     def walls(self) -> frozenset[Coordinate]:
         return frozenset(self._walls)
 
-    def update(self, arena: ArenaResponse) -> dict:
+    @property
+    def trap_memory(self) -> Mapping[Coordinate, int]:
+        """Known stationary traps: cell -> turn it fired (reactivates at N+6)."""
+        return MappingProxyType(self._traps)
+
+    @property
+    def evacuation_cells(self) -> frozenset[Coordinate]:
+        return frozenset(self._evacuation)
+
+    @property
+    def exit_center(self) -> Coordinate | None:
+        if self._size is None:
+            return None
+        return Coordinate(self._size[0] // 2, self._size[1] // 2)
+
+    def sightings(self, field: str) -> Mapping[str | int | Coordinate, Sighting]:
+        return MappingProxyType(self._sightings[field])
+
+    def update(
+        self,
+        arena: ArenaResponse,
+        last_paths: Mapping[str, tuple[Coordinate, ...]] = {},
+        last_starts: Mapping[str, Coordinate] = {},
+    ) -> dict:
         self._reset_for_round(arena.round_id)
+        if arena.size is not None:
+            self._size = arena.size
         visible_cells = set(arena.cells)
         visible_walls = set(arena.walls)
         observed_cells = (
@@ -36,6 +78,8 @@ class ArenaMap:
             | {move.position for move in arena.moves}
         )
         self._update_terrain(observed_cells, visible_walls)
+        self._evacuation.update(arena.evacuation_cells)
+        self._record_trap_moves(arena, last_paths, last_starts)
 
         snapshot = arena.model_dump(mode="json", by_alias=True, exclude_unset=True)
         remembered = self._update_sightings(
@@ -47,6 +91,52 @@ class ArenaMap:
         )
         return snapshot
 
+    def absorb_logs(self, entries: list[LogEntry], event_turn: int) -> None:
+        """Record trap fires from team logs; covers mice that waited (no moves[])."""
+        for entry in entries:
+            if self._last_log_time is not None and entry.time <= self._last_log_time:
+                continue
+            self._last_log_time = entry.time
+            message = entry.message.lower()
+            if "ball" in message or not any(
+                word in message for word in ("hatch", "teleport", "trap")
+            ):
+                continue
+            match = _LOG_COORDINATE.search(entry.message)
+            if match is None:
+                continue
+            cell = Coordinate(int(match.group(1)), int(match.group(2)))
+            if self._traps.get(cell, -1) < event_turn:
+                self._traps[cell] = event_turn
+
+    def _record_trap_moves(
+        self,
+        arena: ArenaResponse,
+        last_paths: Mapping[str, tuple[Coordinate, ...]],
+        last_starts: Mapping[str, Coordinate],
+    ) -> None:
+        event_turn = arena.turn_no - 1
+        ball_swept: set[Coordinate] = set()
+        for trap in arena.traps:
+            ball_swept |= ball_swept_cells(
+                trap.position, trap.facing or "", self._walls, self._cells, self._size
+            )
+        for move in arena.moves:
+            if move.reason not in ("trap", "teleport"):
+                continue
+            path = last_paths.get(move.mouse_id)
+            entrance: Coordinate | None = None
+            if path and 0 < move.steps <= len(path):
+                entrance = path[move.steps - 1]
+            elif move.steps == 0:
+                entrance = last_starts.get(move.mouse_id)
+            if entrance is None and move.reason == "trap":
+                # Люк не перемещает мышь; без данных о пути клетка остановки — она же.
+                entrance = move.position
+            if entrance is None or entrance in ball_swept:
+                continue
+            self._traps[entrance] = event_turn
+
     def _reset_for_round(self, round_id: str) -> None:
         if round_id == self._round_id:
             return
@@ -55,6 +145,10 @@ class ArenaMap:
         self._walls.clear()
         for sightings in self._sightings.values():
             sightings.clear()
+        self._traps.clear()
+        self._evacuation.clear()
+        self._size = None
+        self._last_log_time = None
 
     def _update_terrain(
         self, observed_cells: set[Coordinate], visible_walls: set[Coordinate]
@@ -70,7 +164,7 @@ class ArenaMap:
         remembered = {}
         for field, sightings in self._sightings.items():
             for key, sighting in list(sightings.items()):
-                if Coordinate(*sighting["position"]) in visible_positions:
+                if sighting.position in visible_positions:
                     del sightings[key]
 
             current = set()
@@ -81,14 +175,21 @@ class ArenaMap:
                 entity_id = entity.get("id") if isinstance(entity, dict) else None
                 key = entity_id if isinstance(entity_id, (str, int)) else Coordinate(*position)
                 current.add(key)
-                sightings[key] = {
-                    "position": position,
-                    "lastSeenTurn": turn_no,
-                    "entity": entity,
-                }
+                sightings[key] = Sighting(
+                    position=Coordinate(*position),
+                    last_seen_turn=turn_no,
+                    entity=entity,
+                )
 
             if hidden := [sighting for key, sighting in sightings.items() if key not in current]:
-                remembered[field] = hidden
+                remembered[field] = [
+                    {
+                        "position": list(sighting.position.as_pair()),
+                        "lastSeenTurn": sighting.last_seen_turn,
+                        "entity": sighting.entity,
+                    }
+                    for sighting in hidden
+                ]
         return remembered
 
     @staticmethod

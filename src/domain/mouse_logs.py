@@ -15,6 +15,10 @@ class MouseLogs:
         self._round_id: str | None = None
         self._entries: list[LogEntry] = []
 
+    @property
+    def entries(self) -> list[LogEntry]:
+        return self._entries
+
     def update(self, round_id: str) -> dict:
         if round_id != self._round_id:
             self._round_id = round_id

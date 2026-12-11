@@ -59,6 +59,35 @@ class Pocket(APIModel):
     cheese: int = 0
 
 
+class Equipment(APIModel):
+    """Worn items: 1 = slot occupied, 0 = empty."""
+
+    armor: int = 0
+    belt: int = 0
+    boots: int = 0
+    cap: int = 0
+
+
+class LootBag(APIModel):
+    """Ground loot or a death bag; counts stay 0 until a mouse stands on it."""
+
+    position: _APICoordinate
+    coins: int = 0
+    cheese: int = 0
+    boots: int = 0
+    belt: int = 0
+    armor: int = 0
+    cap: int = 0
+
+
+class VisibleTrap(APIModel):
+    """A rolling ball in team sight; hatches and teleports stay hidden."""
+
+    position: _APICoordinate
+    facing: str | None = None
+    type: str = "ball"
+
+
 class Mouse(APIModel):
     id: str
     position: _APICoordinate
@@ -66,11 +95,15 @@ class Mouse(APIModel):
     speed: int | None = None
     hp: int | None = None
     pocket: Pocket | None = None
-    equipment: JsonValue = None
+    equipment: Equipment | None = None
+    dash_cooldown: int = Field(0, alias="dashCooldown")
+    immunity_turns: int = Field(0, alias="immunityTurns")
 
 
 class EnemyMouse(Mouse):
     seen_by: list[str] = Field(default_factory=list, alias="seenBy")
+    team_id: str | None = Field(None, alias="teamId")
+    walked: list[_APICoordinate] = Field(default_factory=list)
 
 
 class MoveResult(APIModel):
@@ -80,12 +113,16 @@ class MoveResult(APIModel):
     completed: bool
     reason: str | None = None
     position: _APICoordinate
+    action: str | None = None
+    alive: bool | None = None
+    facing: str | None = None
 
 
 class ArenaResponse(APIModel):
     round_id: str = Field(alias="roundId")
     turn_no: int = Field(alias="turnNo")
     next_turn_in: float = Field(alias="nextTurnIn")
+    size: tuple[int, int] | None = None
     mice: list[Mouse] = Field(default_factory=list)
     enemy: list[EnemyMouse] = Field(default_factory=list)
     moves: list[MoveResult] = Field(default_factory=list)
@@ -93,12 +130,15 @@ class ArenaResponse(APIModel):
     walls: list[_APICoordinate] = Field(default_factory=list)
     coins: list[_APIResourceStack] = Field(default_factory=list)
     cheese: list[_APIResourceStack] = Field(default_factory=list)
+    evacuation_cells: list[_APICoordinate] = Field(
+        default_factory=list, alias="evacuationCells"
+    )
     boots: list[_APICoordinate] = Field(default_factory=list)
     belts: list[_APICoordinate] = Field(default_factory=list)
     armors: list[_APICoordinate] = Field(default_factory=list)
     caps: list[_APICoordinate] = Field(default_factory=list)
-    bags: list[JsonValue] = Field(default_factory=list)
-    traps: list[JsonValue] = Field(default_factory=list)
+    bags: list[LootBag] = Field(default_factory=list)
+    traps: list[VisibleTrap] = Field(default_factory=list)
     trap_events: list[JsonValue] = Field(default_factory=list, alias="trapEvents")
 
 

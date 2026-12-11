@@ -12,18 +12,20 @@ from src.clients import TEST_SERVER, DatsEscapeAPIError, DatsEscapeClient
 from src.commands import MouseCommand
 from src.domain.arena_map import ArenaMap, write_map_snapshot
 from src.domain.mouse_logs import MouseLogs
-from src.schemas import ArenaResponse
-from src.strategies import ExploreStrategy
+from src.schemas import ArenaResponse, Coordinate
+from src.strategies import ExploreStrategy, SquadStrategy, Strategy
 
 logger = logging.getLogger(__name__)
 MAP_PATH = Path(__file__).with_name("local") / "map.json"
 
 
-def run_loop(client: DatsEscapeClient) -> None:
+def run_loop(client: DatsEscapeClient, strategy: Strategy) -> None:
     last_turn: tuple[str, int] | None = None
+    last_round: str | None = None
+    last_paths: dict[str, tuple[Coordinate, ...]] = {}
+    last_starts: dict[str, Coordinate] = {}
     mouse_logs = MouseLogs(client)
     arena_map = ArenaMap()
-    strategy = ExploreStrategy()
 
     while True:
         try:
@@ -42,11 +44,24 @@ def run_loop(client: DatsEscapeClient) -> None:
         received_at = time.monotonic()
         turn = (arena.round_id, arena.turn_no)
         if turn != last_turn:
-            snapshot = arena_map.update(arena)
+            if arena.round_id != last_round:
+                last_round = arena.round_id
+                last_paths = {}
+                last_starts = {}
+            snapshot = arena_map.update(arena, last_paths, last_starts)
             commands = strategy.decide(arena, arena_map)
-            if commands:
-                _send_commands(client, arena, commands)
+            recall = strategy.recall_requested
+            if commands or recall:
+                _send_commands(client, arena, commands, recall)
+            positions = {mouse.id: mouse.position for mouse in arena.mice}
+            last_paths = {command.mouse_id: command.path for command in commands if command.path}
+            last_starts = {
+                command.mouse_id: positions[command.mouse_id]
+                for command in commands
+                if command.path and command.mouse_id in positions
+            }
             snapshot.update(mouse_logs.update(arena.round_id))
+            arena_map.absorb_logs(mouse_logs.entries, arena.turn_no - 1)
             write_map_snapshot(MAP_PATH, snapshot)
             logger.info(
                 "Раунд %s, ход %d | мышей %d, видимых соперников %d, "
@@ -65,11 +80,17 @@ def run_loop(client: DatsEscapeClient) -> None:
 
 
 def _send_commands(
-    client: DatsEscapeClient, arena: ArenaResponse, commands: list[MouseCommand]
+    client: DatsEscapeClient,
+    arena: ArenaResponse,
+    commands: list[MouseCommand],
+    recall: bool = False,
 ) -> None:
     try:
         result = client.move(
-            arena.round_id, arena.turn_no, [command.to_payload() for command in commands]
+            arena.round_id,
+            arena.turn_no,
+            [command.to_payload() for command in commands],
+            recall=recall,
         )
     except DatsEscapeAPIError as exc:
         # Устаревший ход или отказ: новый снимок в следующей итерации пересчитает план.
@@ -83,6 +104,15 @@ def _send_commands(
         logger.warning("Сервер сообщил об ошибках хода: %s", result.errors)
 
 
+def _make_strategy() -> Strategy:
+    name = os.getenv("DATS_STRATEGY", "squad").strip().lower()
+    if name == "squad":
+        return SquadStrategy()
+    if name == "explore":
+        return ExploreStrategy()
+    raise ValueError(f"DATS_STRATEGY={name!r}: ожидалось 'squad' или 'explore'")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_dotenv(Path(__file__).with_name(".env"), override=False)
@@ -91,10 +121,16 @@ def main() -> int:
         logger.error("Укажи токен в переменной окружения DATS_TOKEN")
         return 1
 
+    try:
+        strategy = _make_strategy()
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 1
+
     base_url = os.getenv("DATS_BASE_URL") or TEST_SERVER
     try:
         with DatsEscapeClient(token, base_url) as client:
-            run_loop(client)
+            run_loop(client, strategy)
     except KeyboardInterrupt:
         logger.info("Опрос арены остановлен")
     except DatsEscapeAPIError as exc:
