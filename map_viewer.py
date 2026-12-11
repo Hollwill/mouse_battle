@@ -4,6 +4,9 @@
 Карта автообновляется каждые 0.5 с; при ошибке чтения файла повтор через 0.1 с.
 При ошибке обработки снимок сохраняется в error_map.json рядом с исходным файлом.
 Клавиша F5 или кнопка «Обновить» — перечитать файл немедленно.
+Колесо мыши — масштаб от точки под курсором, перетаскивание левой кнопкой —
+сдвиг карты, «Сброс вида» — вернуть исходный вид.
+Кнопка «Сохранить дамп» записывает текущий снимок в папку local/.
 
 Поддерживаемые элементы: cells, walls, mice, enemy, cheese, coins,
 boots, belts, armors, caps, bags, traps, trapEvents, moves.
@@ -12,10 +15,12 @@ boots, belts, armors, caps, bags, traps, trapEvents, moves.
 import json
 import sys
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import ttk
 
 DEFAULT_MAP = Path(__file__).with_name("map.json")
+LOCAL_DIR = Path(__file__).with_name("local")
 ROUND_METADATA_KEYS = {"roundId", "turnNo", "nextTurnIn"}
 
 MOUSE_COLORS = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6",
@@ -32,6 +37,9 @@ EQUIP_KINDS = {
 
 AUTO_REFRESH_MS = 500
 RETRY_MS = 100
+NOTICE_MS = 3000
+ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.2, 20.0, 1.15
+DRAG_THRESHOLD_PX = 3
 
 BG = "#1e1e2e"
 FLOOR = "#ffffff"
@@ -67,11 +75,23 @@ class MapViewer(tk.Tk):
         self.selected = None  # (kind, obj) или None
         self._hit_items = {}  # canvas item id -> (kind, obj)
         self._list_entries = []  # (kind, obj) в порядке списка
+        self.zoom = 1.0  # множитель к размеру «вписать карту в окно»
+        self.pan_x = self.pan_y = 0.0  # сдвиг карты в пикселях
+        self._view = None  # (x0, y0, cols, rows, size, ox, oy) последней отрисовки
+        self._drag_start = None  # (x, y, pan_x, pan_y) на момент нажатия
+        self._drag_moved = False
+        self._notice = None  # временное сообщение в статусе
+        self._notice_job = None
 
         self._build_ui()
         self.bind("<F5>", lambda _e: self.reload())
         self.canvas.bind("<Configure>", lambda _e: self.draw())
-        self.canvas.bind("<Button-1>", self.on_click)
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", self._on_wheel)  # колесо в Linux
+        self.canvas.bind("<Button-5>", self._on_wheel)
         try:
             self.reload()
         except Exception:
@@ -82,6 +102,10 @@ class MapViewer(tk.Tk):
         toolbar = tk.Frame(self, bg=BG)
         toolbar.pack(fill="x", padx=8, pady=(8, 0))
         ttk.Button(toolbar, text="Обновить (F5)", command=self.reload).pack(side="left")
+        ttk.Button(toolbar, text="Сохранить дамп", command=self.save_dump).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(toolbar, text="Сброс вида", command=self.reset_view).pack(
+            side="left", padx=(8, 0))
         self.status = tk.Label(toolbar, text="", bg=BG, fg=TEXT, anchor="w")
         self.status.pack(side="left", padx=12)
 
@@ -125,6 +149,35 @@ class MapViewer(tk.Tk):
             self._save_error_map(self._map_snapshot)
         super().report_callback_exception(exc_type, exc_value, traceback)
 
+    def save_dump(self):
+        if self._map_snapshot is None:
+            self._flash("Нет снимка для сохранения")
+            return
+        d = self.data
+        name = (f"map_r{d.get('roundId', 'x')}_t{d.get('turnNo', 'x')}_"
+                f"{datetime.now():%Y%m%d_%H%M%S}.json")
+        path = LOCAL_DIR / name
+        try:
+            LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self._map_snapshot)
+        except OSError as e:
+            self._flash(f"Ошибка сохранения дампа: {e}")
+            return
+        self._flash(f"Дамп сохранён: {path}")
+
+    def _flash(self, text):
+        # сообщение переживает автообновление статуса в reload()
+        self._notice = text
+        self.status.config(text=text)
+        if self._notice_job is not None:
+            self.after_cancel(self._notice_job)
+        self._notice_job = self.after(NOTICE_MS, self._clear_notice)
+
+    def _clear_notice(self):
+        self._notice = None
+        self._notice_job = None
+        self.reload()
+
     def reload(self) -> bool:
         try:
             snapshot = self.path.read_bytes()
@@ -146,7 +199,7 @@ class MapViewer(tk.Tk):
             status += f"   врагов: {len(d['enemy'])}"
         if d.get("traps"):
             status += f"   ловушек: {len(d['traps'])}"
-        self.status.config(text=status)  # в т.ч. сбрасывает сообщение об ошибке
+        self.status.config(text=self._notice or status)
         if data == self.data:
             return True  # ничего не изменилось — не перерисовываем
         prev_selection = self.selected
@@ -230,6 +283,7 @@ class MapViewer(tk.Tk):
         c = self.canvas
         c.delete("all")
         self._hit_items.clear()
+        self._view = None
         if not self.data:
             return
         w, h = c.winfo_width(), c.winfo_height()
@@ -241,9 +295,10 @@ class MapViewer(tk.Tk):
             return
         x0, y0, x1, y1 = self._bounds()
         cols, rows = x1 - x0 + 1, y1 - y0 + 1
-        size = min(w / cols, h / rows)
-        ox = (w - size * cols) / 2
-        oy = (h - size * rows) / 2
+        size = min(w / cols, h / rows) * self.zoom
+        ox = (w - size * cols) / 2 + self.pan_x
+        oy = (h - size * rows) / 2 + self.pan_y
+        self._view = (x0, y0, cols, rows, size, ox, oy)
 
         def rect(x, y):
             px, py = ox + (x - x0) * size, oy + (y - y0) * size
@@ -424,6 +479,52 @@ class MapViewer(tk.Tk):
         self._register_hit("trapEvent", ev, frame, dot, mark)
 
     # ---------- взаимодействие ----------
+
+    def reset_view(self):
+        self.zoom = 1.0
+        self.pan_x = self.pan_y = 0.0
+        self.draw()
+
+    def _on_press(self, event):
+        self._drag_start = (event.x, event.y, self.pan_x, self.pan_y)
+        self._drag_moved = False
+
+    def _on_drag(self, event):
+        if self._drag_start is None:
+            return
+        sx, sy, px, py = self._drag_start
+        dx, dy = event.x - sx, event.y - sy
+        if not self._drag_moved and max(abs(dx), abs(dy)) < DRAG_THRESHOLD_PX:
+            return  # дрожание при клике не должно превращаться в сдвиг
+        self._drag_moved = True
+        self.pan_x, self.pan_y = px + dx, py + dy
+        self.draw()
+
+    def _on_release(self, event):
+        if self._drag_start is None:
+            return
+        moved = self._drag_moved
+        self._drag_start = None
+        if not moved:
+            self.on_click(event)  # короткий клик по-прежнему выбирает объект
+
+    def _on_wheel(self, event):
+        if self._view is None:
+            return
+        delta = event.delta or (120 if event.num == 4 else -120)
+        steps = delta / 120 if abs(delta) >= 120 else delta  # Windows ±120, macOS ±1
+        zoom = min(ZOOM_MAX, max(ZOOM_MIN, self.zoom * ZOOM_STEP ** steps))
+        if zoom == self.zoom:
+            return
+        _, _, cols, rows, size, ox, oy = self._view
+        k = zoom / self.zoom
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        # точка карты под курсором остаётся на месте
+        u, v = (event.x - ox) / size, (event.y - oy) / size
+        self.pan_x = event.x - u * size * k - (w - size * k * cols) / 2
+        self.pan_y = event.y - v * size * k - (h - size * k * rows) / 2
+        self.zoom = zoom
+        self.draw()
 
     def on_click(self, event):
         for item in reversed(self.canvas.find_overlapping(event.x, event.y,
