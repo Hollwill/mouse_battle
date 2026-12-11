@@ -45,7 +45,7 @@ def run_loop(client: DatsEscapeClient) -> None:
                 len(arena.enemy),
                 len(arena.cells),
                 len(arena.walls),
-                sum(amount for _, _, amount in arena.coins),
+                sum(stack.amount if stack.amount is not None else 1 for stack in arena.coins),
             )
             last_turn = turn
 
