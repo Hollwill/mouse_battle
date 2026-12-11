@@ -16,6 +16,7 @@ from pathlib import Path
 from tkinter import ttk
 
 DEFAULT_MAP = Path(__file__).with_name("map.json")
+ROUND_METADATA_KEYS = {"roundId", "turnNo", "nextTurnIn"}
 
 MOUSE_COLORS = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6",
                 "#1abc9c", "#e84393", "#fdcb6e"]
@@ -231,10 +232,14 @@ class MapViewer(tk.Tk):
         self._hit_items.clear()
         if not self.data:
             return
-        x0, y0, x1, y1 = self._bounds()
         w, h = c.winfo_width(), c.winfo_height()
         if w < 2 or h < 2:
             return
+        if self.data.keys() == ROUND_METADATA_KEYS:
+            c.create_text(w / 2, h / 2, text="Раунд завершен", fill=TEXT,
+                          font=("Helvetica", 24, "bold"))
+            return
+        x0, y0, x1, y1 = self._bounds()
         cols, rows = x1 - x0 + 1, y1 - y0 + 1
         size = min(w / cols, h / rows)
         ox = (w - size * cols) / 2
