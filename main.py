@@ -1,16 +1,75 @@
-# This is a sample Python script.
+"""Read and report the current DatsEscape arena."""
 
-# Press ⌃R to execute it or replace it with your code.
-# Press Double ⇧ to search everywhere for classes, files, tool windows, actions, and settings.
+import logging
+import os
+import time
+from http.client import HTTPException
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from src.clients import TEST_SERVER, DatsEscapeAPIError, DatsEscapeClient
+
+logger = logging.getLogger(__name__)
 
 
-def print_hi(name):
-    # Use a breakpoint in the code line below to debug your script.
-    print(f'Hi, {name}')  # Press ⌘F8 to toggle the breakpoint.
+def run_loop(client: DatsEscapeClient) -> None:
+    last_turn: tuple[str, int] | None = None
+
+    while True:
+        try:
+            arena = client.get_arena()
+        except DatsEscapeAPIError as exc:
+            if exc.status not in {408, 429} and exc.status < 500:
+                raise
+            logger.warning("%s, повтор через 2 с", exc)
+            time.sleep(2)
+            continue
+        except (OSError, HTTPException) as exc:
+            logger.warning("Ошибка соединения (%s), повтор через 2 с", type(exc).__name__)
+            time.sleep(2)
+            continue
+
+        turn = (arena.round_id, arena.turn_no)
+        if turn != last_turn:
+            logger.info(
+                "Раунд %s, ход %d | мышей %d, видимых соперников %d, "
+                "видимых клеток %d, стен %d, монет на карте в обзоре %d",
+                arena.round_id,
+                arena.turn_no,
+                len(arena.mice),
+                len(arena.enemy),
+                len(arena.cells),
+                len(arena.walls),
+                sum(amount for _, _, amount in arena.coins),
+            )
+            last_turn = turn
+
+        time.sleep(max(0.1, arena.next_turn_in))
 
 
-# Press the green button in the gutter to run the script.
-if __name__ == '__main__':
-    print_hi('PyCharm')
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    load_dotenv(Path(__file__).with_name(".env"), override=False)
+    token = os.getenv("DATS_TOKEN", "").strip()
+    if not token:
+        logger.error("Укажи токен в переменной окружения DATS_TOKEN")
+        return 1
 
-# See PyCharm help at https://www.jetbrains.com/help/pycharm/
+    base_url = os.getenv("DATS_BASE_URL") or TEST_SERVER
+    try:
+        with DatsEscapeClient(token, base_url) as client:
+            run_loop(client)
+    except KeyboardInterrupt:
+        logger.info("Опрос арены остановлен")
+    except DatsEscapeAPIError as exc:
+        logger.error("%s", exc)
+        return 1
+    except ValueError as exc:
+        logger.error("Ошибка конфигурации или формата ответа (%s)", type(exc).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

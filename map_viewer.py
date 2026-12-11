@@ -2,6 +2,7 @@
 
 Запуск: python map_viewer.py [путь_к_json]
 Карта автообновляется каждые 0.5 с; при ошибке чтения файла повтор через 0.1 с.
+При ошибке обработки снимок сохраняется в error_map.json рядом с исходным файлом.
 Клавиша F5 или кнопка «Обновить» — перечитать файл немедленно.
 
 Поддерживаемые элементы: cells, walls, mice, enemy, cheese, coins,
@@ -60,6 +61,7 @@ class MapViewer(tk.Tk):
         self.configure(bg=BG)
 
         self.path = path
+        self._map_snapshot: bytes | None = None
         self.data = {}
         self.selected = None  # (kind, obj) или None
         self._hit_items = {}  # canvas item id -> (kind, obj)
@@ -69,7 +71,10 @@ class MapViewer(tk.Tk):
         self.bind("<F5>", lambda _e: self.reload())
         self.canvas.bind("<Configure>", lambda _e: self.draw())
         self.canvas.bind("<Button-1>", self.on_click)
-        self.reload()
+        try:
+            self.reload()
+        except Exception:
+            self.report_callback_exception(*sys.exc_info())
         self.after(AUTO_REFRESH_MS, self._auto_refresh)
 
     def _build_ui(self):
@@ -107,12 +112,31 @@ class MapViewer(tk.Tk):
         ok = self.reload()
         self.after(AUTO_REFRESH_MS if ok else RETRY_MS, self._auto_refresh)
 
+    def _save_error_map(self, snapshot: bytes) -> None:
+        error_path = self.path.with_name("error_map.json")
+        try:
+            error_path.write_bytes(snapshot)
+        except OSError as exc:
+            print(f"Не удалось сохранить {error_path}: {exc}", file=sys.stderr)
+
+    def report_callback_exception(self, exc_type, exc_value, traceback):
+        if self._map_snapshot is not None:
+            self._save_error_map(self._map_snapshot)
+        super().report_callback_exception(exc_type, exc_value, traceback)
+
     def reload(self) -> bool:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
+            snapshot = self.path.read_bytes()
+        except OSError as e:
             self.status.config(text=f"Ошибка чтения {self.path.name}: {e}")
             return False
+        try:
+            data = json.loads(snapshot)
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            self._save_error_map(snapshot)
+            self.status.config(text=f"Ошибка чтения {self.path.name}: {e}")
+            return False
+        self._map_snapshot = snapshot
         d = data
         status = (f"Раунд {d.get('roundId', '?')}   ход {d.get('turnNo', '?')}   "
                   f"следующий ход через {d.get('nextTurnIn', '?')} c   "
