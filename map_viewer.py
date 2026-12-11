@@ -7,6 +7,8 @@
 Колесо мыши или прокрутка двумя пальцами — масштаб от точки под курсором.
 Перетаскивание левой кнопкой — сдвиг карты, «Сброс вида» — вернуть исходный вид.
 Кнопка «Сохранить дамп» записывает текущий снимок в папку local/.
+При гибели мыши или смене раунда снимок автоматически сохраняется в local/
+с суффиксом _death или _round_end.
 Миникарта в левом нижнем углу — вся карта с крупными маркерами мышей;
 жёлтая рамка на ней — текущая область просмотра.
 
@@ -169,17 +171,41 @@ class MapViewer(tk.Tk):
         if self._map_snapshot is None:
             self._flash("Нет снимка для сохранения")
             return
-        d = self.data
-        name = (f"map_r{d.get('roundId', 'x')}_t{d.get('turnNo', 'x')}_"
-                f"{datetime.now():%Y%m%d_%H%M%S}.json")
+        path = self._write_dump(self._map_snapshot, self.data)
+        if path is not None:
+            self._flash(f"Дамп сохранён: {path}")
+
+    def _write_dump(self, snapshot: bytes, data: dict, suffix: str = "") -> Path | None:
+        name = (f"map_r{data.get('roundId', 'x')}_t{data.get('turnNo', 'x')}_"
+                f"{datetime.now():%Y%m%d_%H%M%S}{suffix}.json")
         path = LOCAL_DIR / name
         try:
             LOCAL_DIR.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(self._map_snapshot)
+            path.write_bytes(snapshot)
         except OSError as e:
             self._flash(f"Ошибка сохранения дампа: {e}")
+            return None
+        return path
+
+    def _autosave(self, prev_data, prev_snapshot, data, snapshot):
+        if prev_snapshot is None or not prev_data:
             return
-        self._flash(f"Дамп сохранён: {path}")
+        round_ended = (data.keys() == ROUND_METADATA_KEYS
+                       and prev_data.keys() != ROUND_METADATA_KEYS)
+        if data.get("roundId") != prev_data.get("roundId") or round_ended:
+            # сохраняем последний снимок завершённого раунда, пока он не потерян
+            if prev_data.keys() == ROUND_METADATA_KEYS:
+                return
+            path = self._write_dump(prev_snapshot, prev_data, "_round_end")
+            if path is not None:
+                self._flash(f"Смена раунда, дамп сохранён: {path}")
+            return
+        gone = ({m["id"] for m in prev_data.get("mice", [])}
+                - {m["id"] for m in data.get("mice", [])})
+        if gone:
+            path = self._write_dump(snapshot, data, "_death")
+            if path is not None:
+                self._flash(f"Мышь выбыла, дамп сохранён: {path}")
 
     def _flash(self, text):
         # сообщение переживает автообновление статуса в reload()
@@ -206,6 +232,7 @@ class MapViewer(tk.Tk):
             self._save_error_map(snapshot)
             self.status.config(text=f"Ошибка чтения {self.path.name}: {e}")
             return False
+        prev_data, prev_snapshot = self.data, self._map_snapshot
         self._map_snapshot = snapshot
         d = data
         status = (f"Раунд {d.get('roundId', '?')}   ход {d.get('turnNo', '?')}   "
@@ -218,6 +245,7 @@ class MapViewer(tk.Tk):
         self.status.config(text=self._notice or status)
         if data == self.data:
             return True  # ничего не изменилось — не перерисовываем
+        self._autosave(prev_data, prev_snapshot, data, snapshot)
         prev_selection = self.selected
         self.data = data
 
