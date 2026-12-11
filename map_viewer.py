@@ -9,6 +9,8 @@
 Кнопка «Сохранить дамп» записывает текущий снимок в папку local/.
 При гибели мыши или смене раунда снимок автоматически сохраняется в local/
 с суффиксом _death или _round_end.
+Координаты клетки под курсором показываются в правой панели.
+При обновлении данных вид карты не сдвигается; смена раунда сбрасывает вид.
 Миникарта в левом нижнем углу — вся карта с крупными маркерами мышей;
 жёлтая рамка на ней — текущая область просмотра.
 
@@ -48,6 +50,7 @@ DRAG_THRESHOLD_PX = 3
 MINIMAP_SIZE = 180  # габарит миникарты, px
 MINIMAP_MARGIN = 10
 MINIMAP_STIPPLE = "gray75"  # лёгкая прозрачность: Tk не умеет альфу элементов
+CURSOR_IDLE = "Курсор: —"
 
 BG = "#1e1e2e"
 FLOOR = "#ffffff"
@@ -57,23 +60,6 @@ WALL = "#000000"
 REMEMBERED_WALL = "#494d59"
 WALL_EDGE = "#000000"
 TEXT = "#e0e0e8"
-
-LEGEND = (
-    "Легенда:\n"
-    "белый пол и чёрные стены — текущий обзор\n"
-    "серый пол и стены — вне обзора\n"
-    "круг с номером — своя мышь\n"
-    "квадрат В# — вражеская мышь\n"
-    "жёлтый треугольник — сыр (число рядом)\n"
-    "золотой круг — монеты (число внутри)\n"
-    "Б/П/Д/К — ботинки/пояс/доспех/кепка\n"
-    "С — сумка с добычей\n"
-    "треугольник ! — ловушка (серая — неактивна)\n"
-    "красная пунктирная рамка — событие ловушки\n"
-    "пунктирная стрелка — перемещение (moves)\n"
-    "жёлтая рамка миникарты — текущая область просмотра"
-)
-
 
 class MapViewer(tk.Tk):
     def __init__(self, path: Path):
@@ -103,6 +89,8 @@ class MapViewer(tk.Tk):
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", lambda _e: self.coords.config(text=CURSOR_IDLE))
         window_system = self.tk.call("tk", "windowingsystem")
         self._wheel_units_per_step = 1 if tk.TkVersion < 9 and window_system == "aqua" else 120
         if tk.TkVersion >= 9:
@@ -136,6 +124,9 @@ class MapViewer(tk.Tk):
         side = tk.Frame(body, bg=BG, width=280)
         side.pack(side="right", fill="y", padx=(8, 0))
         side.pack_propagate(False)
+        self.coords = tk.Label(side, text=CURSOR_IDLE, bg=BG, fg=TEXT,
+                               anchor="w", font=("Menlo", 13))
+        self.coords.pack(fill="x", pady=(0, 6))
         tk.Label(side, text="Мыши и враги (клик по карте или списку)", bg=BG,
                  fg=TEXT, anchor="w").pack(fill="x")
         self.mouse_list = tk.Listbox(side, bg="#2a2a3d", fg=TEXT, height=8,
@@ -146,8 +137,6 @@ class MapViewer(tk.Tk):
         self.details = tk.Text(side, bg="#2a2a3d", fg=TEXT, wrap="word", height=14,
                                highlightthickness=0, state="disabled")
         self.details.pack(fill="both", expand=True)
-        tk.Label(side, text=LEGEND, bg=BG, fg="#9a9ab0", justify="left",
-                 anchor="w", font=("Helvetica", 11)).pack(fill="x", pady=(8, 0))
 
     # ---------- данные ----------
 
@@ -247,7 +236,12 @@ class MapViewer(tk.Tk):
             return True  # ничего не изменилось — не перерисовываем
         self._autosave(prev_data, prev_snapshot, data, snapshot)
         prev_selection = self.selected
+        prev_view = self._view
         self.data = data
+        if d.get("roundId") != prev_data.get("roundId"):
+            self.zoom, self.pan_x, self.pan_y = 1.0, 0.0, 0.0
+        else:
+            self._keep_view(prev_view)
 
         self._list_entries = ([("mouse", m) for m in d.get("mice", [])]
                               + [("enemy", e) for e in d.get("enemy", [])])
@@ -265,6 +259,25 @@ class MapViewer(tk.Tk):
         self.show_details(self.selected)
         self.draw()
         return True
+
+    def _keep_view(self, prev_view):
+        # границы карты растут с новыми данными; компенсируем их изменение
+        # через zoom/pan, чтобы клетки остались на прежних экранных позициях
+        if prev_view is None:
+            return
+        bounds = self._bounds()
+        if bounds is None:
+            return
+        x0, y0, _cols, _rows, size, ox, oy = prev_view
+        nx0, ny0, nx1, ny1 = bounds
+        ncols, nrows = nx1 - nx0 + 1, ny1 - ny0 + 1
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        base = min(w / ncols, h / nrows)
+        if base <= 0:
+            return
+        self.zoom = size / base
+        self.pan_x = ox + (nx0 - x0) * size - (w - size * ncols) / 2
+        self.pan_y = oy + (ny0 - y0) * size - (h - size * nrows) / 2
 
     def _objects_of(self, kind):
         if kind == "remembered":
@@ -374,16 +387,6 @@ class MapViewer(tk.Tk):
         for x, y in walls:
             fill = WALL if (x, y) in visible_walls else REMEMBERED_WALL
             c.create_rectangle(*rect(x, y), fill=fill, outline=WALL_EDGE)
-
-        # подписи координат, если клетки достаточно крупные
-        if size >= 34:
-            wall_set = {tuple(p) for p in walls}
-            for x, y in cells + walls:
-                px, py, _, _ = rect(x, y)
-                on_wall = (x, y) in wall_set
-                c.create_text(px + 4, py + 3, anchor="nw", text=f"{x},{y}",
-                              fill="#808080" if on_wall else "#a0a0a8",
-                              font=("Menlo", max(8, int(size * 0.14))))
 
         for ev in self.data.get("trapEvents", []):
             self._draw_trap_event(ev, rect, size)
@@ -655,6 +658,7 @@ class MapViewer(tk.Tk):
         self._drag_moved = True
         self.pan_x, self.pan_y = px + dx, py + dy
         self.draw()
+        self._on_motion(event)
 
     def _on_release(self, event):
         if self._drag_start is None:
@@ -690,6 +694,16 @@ class MapViewer(tk.Tk):
         self.pan_y = y - v * size * k - (h - size * k * rows) / 2
         self.zoom = zoom
         self.draw()
+
+    def _on_motion(self, event):
+        text = CURSOR_IDLE
+        if self._view is not None:
+            x0, y0, cols, rows, size, ox, oy = self._view
+            x = x0 + int((event.x - ox) // size)
+            y = y0 + int((event.y - oy) // size)
+            if 0 <= x - x0 < cols and 0 <= y - y0 < rows:
+                text = f"Курсор: ({x}, {y})"
+        self.coords.config(text=text)
 
     def on_click(self, event):
         for item in reversed(self.canvas.find_overlapping(event.x, event.y,
