@@ -1,0 +1,445 @@
+"""Графический просмотрщик карты из map.json (снимок раунда игры).
+
+Запуск: python map_viewer.py [путь_к_json]
+Клавиша F5 или кнопка «Обновить» — перечитать файл (можно следить за игрой вживую).
+
+Поддерживаемые элементы: cells, walls, mice, enemy, cheese, coins,
+boots, belts, armors, caps, bags, traps, trapEvents, moves.
+"""
+
+import json
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+
+DEFAULT_MAP = Path(__file__).with_name("map.json")
+
+MOUSE_COLORS = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6",
+                "#1abc9c", "#e84393", "#fdcb6e"]
+FACING_VECTORS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+
+# ключ списка в json -> (буква на значке, цвет, русское название)
+EQUIP_KINDS = {
+    "boots": ("Б", "#8d6e63", "ботинки"),
+    "belts": ("П", "#d35400", "пояс"),
+    "armors": ("Д", "#607d8b", "доспех"),
+    "caps": ("К", "#8e44ad", "кепка"),
+}
+
+BG = "#1e1e2e"
+FLOOR = "#ffffff"
+FLOOR_LINE = "#c8c8d0"
+WALL = "#000000"
+WALL_EDGE = "#000000"
+TEXT = "#e0e0e8"
+
+LEGEND = (
+    "Легенда:\n"
+    "круг с номером — своя мышь\n"
+    "квадрат В# — вражеская мышь\n"
+    "жёлтый треугольник — сыр (число рядом)\n"
+    "золотой круг — монеты (число внутри)\n"
+    "Б/П/Д/К — ботинки/пояс/доспех/кепка\n"
+    "С — сумка с добычей\n"
+    "треугольник ! — ловушка (серая — неактивна)\n"
+    "красная пунктирная рамка — событие ловушки\n"
+    "пунктирная стрелка — перемещение (moves)"
+)
+
+
+class MapViewer(tk.Tk):
+    def __init__(self, path: Path):
+        super().__init__()
+        self.title(f"Карта — {path.name}")
+        self.geometry("1100x750")
+        self.configure(bg=BG)
+
+        self.path = path
+        self.data = {}
+        self.selected = None  # (kind, obj) или None
+        self._hit_items = {}  # canvas item id -> (kind, obj)
+        self._list_entries = []  # (kind, obj) в порядке списка
+
+        self._build_ui()
+        self.bind("<F5>", lambda _e: self.reload())
+        self.canvas.bind("<Configure>", lambda _e: self.draw())
+        self.canvas.bind("<Button-1>", self.on_click)
+        self.reload()
+
+    def _build_ui(self):
+        toolbar = tk.Frame(self, bg=BG)
+        toolbar.pack(fill="x", padx=8, pady=(8, 0))
+        ttk.Button(toolbar, text="Обновить (F5)", command=self.reload).pack(side="left")
+        self.status = tk.Label(toolbar, text="", bg=BG, fg=TEXT, anchor="w")
+        self.status.pack(side="left", padx=12)
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+
+        self.canvas = tk.Canvas(body, bg=BG, highlightthickness=0)
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        side = tk.Frame(body, bg=BG, width=280)
+        side.pack(side="right", fill="y", padx=(8, 0))
+        side.pack_propagate(False)
+        tk.Label(side, text="Мыши и враги (клик по карте или списку)", bg=BG,
+                 fg=TEXT, anchor="w").pack(fill="x")
+        self.mouse_list = tk.Listbox(side, bg="#2a2a3d", fg=TEXT, height=8,
+                                     selectbackground="#50507a",
+                                     highlightthickness=0, activestyle="none")
+        self.mouse_list.pack(fill="x", pady=(4, 8))
+        self.mouse_list.bind("<<ListboxSelect>>", self.on_list_select)
+        self.details = tk.Text(side, bg="#2a2a3d", fg=TEXT, wrap="word", height=14,
+                               highlightthickness=0, state="disabled")
+        self.details.pack(fill="both", expand=True)
+        tk.Label(side, text=LEGEND, bg=BG, fg="#9a9ab0", justify="left",
+                 anchor="w", font=("Helvetica", 11)).pack(fill="x", pady=(8, 0))
+
+    # ---------- данные ----------
+
+    def reload(self):
+        try:
+            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            self.status.config(text=f"Ошибка чтения {self.path.name}: {e}")
+            return
+        d = self.data
+        status = (f"Раунд {d.get('roundId', '?')}   ход {d.get('turnNo', '?')}   "
+                  f"следующий ход через {d.get('nextTurnIn', '?')} c   "
+                  f"мышей: {len(d.get('mice', []))}")
+        if d.get("enemy"):
+            status += f"   врагов: {len(d['enemy'])}"
+        if d.get("traps"):
+            status += f"   ловушек: {len(d['traps'])}"
+        self.status.config(text=status)
+
+        self._list_entries = ([("mouse", m) for m in d.get("mice", [])]
+                              + [("enemy", e) for e in d.get("enemy", [])])
+        self.mouse_list.delete(0, "end")
+        for kind, m in self._list_entries:
+            x, y = m["position"]
+            name = "Мышь" if kind == "mouse" else "Враг"
+            self.mouse_list.insert("end", f"{name}  ({x}, {y})  hp {m['hp']}")
+        self.selected = None
+        self.show_details(None)
+        self.draw()
+
+    def _actor_color(self, kind, obj):
+        actors = self.data.get("mice", []) if kind == "mouse" else self.data.get("enemy", [])
+        return MOUSE_COLORS[actors.index(obj) % len(MOUSE_COLORS)]
+
+    def _moves_of(self, mouse_id):
+        return [mv for mv in self.data.get("moves", []) if mv.get("mouseId") == mouse_id]
+
+    # ---------- отрисовка ----------
+
+    def _bounds(self):
+        d = self.data
+        points = (d.get("walls", []) + d.get("cells", [])
+                  + [m["position"] for m in d.get("mice", [])]
+                  + [m["position"] for m in d.get("enemy", [])]
+                  + [b["position"] for b in d.get("bags", [])]
+                  + [t["position"] for t in d.get("traps", [])]
+                  + [t["position"] for t in d.get("trapEvents", [])]
+                  + [mv["position"] for mv in d.get("moves", [])]
+                  + [p[:2] for key in ("cheese", "coins") for p in d.get(key, [])]
+                  + [p for key in EQUIP_KINDS for p in d.get(key, [])])
+        xs, ys = zip(*points)
+        return min(xs) - 1, min(ys) - 1, max(xs) + 1, max(ys) + 1
+
+    def _register_hit(self, kind, obj, *items):
+        for item in items:
+            self._hit_items[item] = (kind, obj)
+
+    def _is_selected(self, kind, obj):
+        return (self.selected is not None and self.selected[0] == kind
+                and self.selected[1] is obj)
+
+    def draw(self):
+        c = self.canvas
+        c.delete("all")
+        self._hit_items.clear()
+        if not self.data:
+            return
+        x0, y0, x1, y1 = self._bounds()
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 2 or h < 2:
+            return
+        cols, rows = x1 - x0 + 1, y1 - y0 + 1
+        size = min(w / cols, h / rows)
+        ox = (w - size * cols) / 2
+        oy = (h - size * rows) / 2
+
+        def rect(x, y):
+            px, py = ox + (x - x0) * size, oy + (y - y0) * size
+            return px, py, px + size, py + size
+
+        for x, y in self.data.get("cells", []):
+            c.create_rectangle(*rect(x, y), fill=FLOOR, outline=FLOOR_LINE)
+        for x, y in self.data.get("walls", []):
+            c.create_rectangle(*rect(x, y), fill=WALL, outline=WALL_EDGE)
+
+        # подписи координат, если клетки достаточно крупные
+        if size >= 34:
+            wall_set = {tuple(p) for p in self.data.get("walls", [])}
+            for x, y in self.data.get("cells", []) + self.data.get("walls", []):
+                px, py, _, _ = rect(x, y)
+                on_wall = (x, y) in wall_set
+                c.create_text(px + 4, py + 3, anchor="nw", text=f"{x},{y}",
+                              fill="#808080" if on_wall else "#a0a0a8",
+                              font=("Menlo", max(8, int(size * 0.14))))
+
+        for ev in self.data.get("trapEvents", []):
+            self._draw_trap_event(ev, rect, size)
+        for entry in self.data.get("cheese", []):
+            self._draw_cheese(entry, rect, size)
+        for entry in self.data.get("coins", []):
+            self._draw_coins(entry, rect, size)
+        for key, (letter, color, _name) in EQUIP_KINDS.items():
+            for pos in self.data.get(key, []):
+                self._draw_equipment(key, pos, letter, color, rect, size)
+        for bag in self.data.get("bags", []):
+            self._draw_bag(bag, rect, size)
+        for trap in self.data.get("traps", []):
+            self._draw_trap(trap, rect, size)
+
+        for kind, key in (("mouse", "mice"), ("enemy", "enemy")):
+            for i, m in enumerate(self.data.get(key, [])):
+                self._draw_moves(m, kind, rect, size)
+                self._draw_actor(m, kind, i, rect, size)
+
+    def _draw_actor(self, m, kind, index, rect, size):
+        c = self.canvas
+        x, y = m["position"]
+        px0, py0, px1, py1 = rect(x, y)
+        cx, cy = (px0 + px1) / 2, (py0 + py1) / 2
+        r = size * 0.30
+        color = MOUSE_COLORS[index % len(MOUSE_COLORS)]
+        selected = self._is_selected(kind, m)
+
+        if kind == "mouse":
+            body = c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color,
+                                 outline="#2c3e50" if selected else BG,
+                                 width=3 if selected else 1)
+            label_text = str(index + 1)
+        else:
+            body = c.create_rectangle(cx - r, cy - r, cx + r, cy + r, fill=color,
+                                      outline="#2c3e50" if selected else "#c0392b",
+                                      width=3 if selected else 2)
+            label_text = f"В{index + 1}"
+
+        # стрелка направления взгляда
+        dx, dy = FACING_VECTORS.get(m.get("facing"), (0, -1))
+        tip = (cx + dx * r * 1.35, cy + dy * r * 1.35)
+        base = (cx + dx * r * 0.4, cy + dy * r * 0.4)
+        perp = (-dy, dx)
+        p1 = (base[0] + perp[0] * r * 0.45, base[1] + perp[1] * r * 0.45)
+        p2 = (base[0] - perp[0] * r * 0.45, base[1] - perp[1] * r * 0.45)
+        arrow = c.create_polygon(tip, p1, p2, fill="white")
+
+        label = c.create_text(cx, cy, text=label_text, fill="white",
+                              font=("Helvetica", max(8, int(r * 0.8)), "bold"))
+        self._register_hit(kind, m, body, arrow, label)
+
+        # полоска здоровья над мышью
+        hp = max(0, min(100, m.get("hp", 0))) / 100
+        bw = size * 0.7
+        bx, by = cx - bw / 2, py0 + size * 0.06
+        c.create_rectangle(bx, by, bx + bw, by + size * 0.07, fill="#555", outline="")
+        c.create_rectangle(bx, by, bx + bw * hp, by + size * 0.07,
+                           fill="#2ecc71" if hp > 0.5 else "#e67e22" if hp > 0.25
+                           else "#e74c3c", outline="")
+
+    def _draw_moves(self, m, kind, rect, size):
+        for mv in self._moves_of(m.get("id")):
+            if mv["position"] == m["position"]:
+                continue
+            ax, ay = m["position"]
+            bx, by = mv["position"]
+            pa = rect(ax, ay)
+            pb = rect(bx, by)
+            line = self.canvas.create_line(
+                (pa[0] + pa[2]) / 2, (pa[1] + pa[3]) / 2,
+                (pb[0] + pb[2]) / 2, (pb[1] + pb[3]) / 2,
+                fill=self._actor_color(kind, m), width=2, dash=(6, 4),
+                arrow="last", arrowshape=(size * 0.2, size * 0.25, size * 0.08))
+            self._register_hit(kind, m, line)
+
+    def _draw_cheese(self, entry, rect, size):
+        x, y = entry[:2]
+        amount = entry[2] if len(entry) > 2 else 1
+        px0, py0, px1, py1 = rect(x, y)
+        cx, cy = px0 + size * 0.24, py1 - size * 0.28
+        h = size * 0.13
+        tri = self.canvas.create_polygon(cx - h, cy + h, cx + h, cy + h,
+                                         cx + h * 0.3, cy - h,
+                                         fill="#f1c40f", outline="#b7950b")
+        text = self.canvas.create_text(cx, py1 - size * 0.07, text=str(amount),
+                                       fill="#7d6608",
+                                       font=("Helvetica", max(7, int(size * 0.13)), "bold"))
+        self._register_hit("cheese", entry, tri, text)
+
+    def _draw_coins(self, entry, rect, size):
+        x, y = entry[:2]
+        amount = entry[2] if len(entry) > 2 else 1
+        px0, py0, px1, py1 = rect(x, y)
+        cx, cy = px1 - size * 0.24, py1 - size * 0.26
+        r = size * 0.14
+        coin = self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                       fill="#d4a017", outline="#9c7a10")
+        text = self.canvas.create_text(cx, cy, text=str(amount), fill="white",
+                                       font=("Helvetica", max(6, int(r * 0.9)), "bold"))
+        self._register_hit("coins", entry, coin, text)
+
+    def _draw_equipment(self, key, pos, letter, color, rect, size):
+        x, y = pos
+        px0, py0, _, _ = rect(x, y)
+        # значки экипировки в ряд под полоской hp
+        slot = list(EQUIP_KINDS).index(key)
+        cx = px0 + size * (0.18 + 0.26 * slot)
+        cy = py0 + size * 0.30
+        h = size * 0.11
+        badge = self.canvas.create_rectangle(cx - h, cy - h, cx + h, cy + h,
+                                             fill=color, outline="")
+        text = self.canvas.create_text(cx, cy, text=letter, fill="white",
+                                       font=("Helvetica", max(6, int(h * 1.1)), "bold"))
+        self._register_hit(key, pos, badge, text)
+
+    def _draw_bag(self, bag, rect, size):
+        x, y = bag["position"]
+        px0, py0, px1, py1 = rect(x, y)
+        cx, cy = (px0 + px1) / 2, py1 - size * 0.20
+        h = size * 0.13
+        handle = self.canvas.create_arc(cx - h * 0.6, cy - h * 1.6,
+                                        cx + h * 0.6, cy - h * 0.4,
+                                        start=0, extent=180, style="arc",
+                                        outline="#5d4037", width=max(1, size * 0.03))
+        body = self.canvas.create_rectangle(cx - h, cy - h * 0.7, cx + h, cy + h,
+                                            fill="#795548", outline="#5d4037")
+        text = self.canvas.create_text(cx, cy + h * 0.15, text="С", fill="white",
+                                       font=("Helvetica", max(6, int(h * 0.9)), "bold"))
+        self._register_hit("bag", bag, body, text, handle)
+
+    def _draw_trap(self, trap, rect, size):
+        x, y = trap["position"]
+        px0, py0, px1, py1 = rect(x, y)
+        cx, cy = px1 - size * 0.20, py0 + size * 0.28
+        h = size * 0.13
+        active = trap.get("active", True)
+        color = "#e74c3c" if active else "#9e9e9e"
+        tri = self.canvas.create_polygon(cx, cy - h, cx - h, cy + h, cx + h, cy + h,
+                                         fill=color, outline="#7b241c" if active else "#616161")
+        mark = self.canvas.create_text(cx, cy + h * 0.25, text="!", fill="white",
+                                       font=("Helvetica", max(6, int(h * 1.1)), "bold"))
+        self._register_hit("trap", trap, tri, mark)
+
+    def _draw_trap_event(self, ev, rect, size):
+        x, y = ev["position"]
+        px0, py0, px1, py1 = rect(x, y)
+        inset = size * 0.04
+        frame = self.canvas.create_rectangle(px0 + inset, py0 + inset,
+                                             px1 - inset, py1 - inset,
+                                             outline="#e74c3c", width=2, dash=(6, 3))
+        cx, cy = px0 + size * 0.14, (py0 + py1) / 2
+        r = size * 0.10
+        dot = self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                      fill="#e74c3c", outline="")
+        mark = self.canvas.create_text(cx, cy, text="!", fill="white",
+                                       font=("Helvetica", max(6, int(r * 1.2)), "bold"))
+        self._register_hit("trapEvent", ev, frame, dot, mark)
+
+    # ---------- взаимодействие ----------
+
+    def on_click(self, event):
+        for item in reversed(self.canvas.find_overlapping(event.x, event.y,
+                                                          event.x, event.y)):
+            if item in self._hit_items:
+                self.select(*self._hit_items[item])
+                return
+        self.select(None, None)
+
+    def on_list_select(self, _event):
+        sel = self.mouse_list.curselection()
+        if sel:
+            self.select(*self._list_entries[sel[0]])
+
+    def select(self, kind, obj):
+        self.selected = (kind, obj) if obj is not None else None
+        self.show_details(self.selected)
+        self.draw()
+
+    def show_details(self, selection):
+        self.details.config(state="normal")
+        self.details.delete("1.0", "end")
+        if selection is None:
+            self.details.insert("end", "Кликните по объекту на карте,\n"
+                                       "чтобы увидеть его параметры.")
+        else:
+            kind, obj = selection
+            self.details.insert("end", self._details_text(kind, obj))
+        self.details.config(state="disabled")
+
+    def _details_text(self, kind, obj):
+        if kind in ("mouse", "enemy"):
+            m = obj
+            pocket = m.get("pocket", {})
+            equip = m.get("equipment", {})
+            text = (f"{'Своя мышь' if kind == 'mouse' else 'Вражеская мышь'}\n"
+                    f"id: {m['id']}\n"
+                    f"позиция: {tuple(m['position'])}\n"
+                    f"направление: {m.get('facing')}\n"
+                    f"hp: {m.get('hp')}   скорость: {m.get('speed')}\n"
+                    f"иммунитет: {m.get('immunityTurns')} ход.\n"
+                    f"откат рывка: {m.get('dashCooldown')}\n")
+            if kind == "enemy":
+                text += (f"команда: {m.get('teamId')}\n"
+                         f"видят: {', '.join(m.get('seenBy', [])) or '—'}\n")
+            text += (f"\nКарманы:\n  сыр: {pocket.get('cheese', 0)}\n"
+                     f"  монеты: {pocket.get('coins', 0)}\n\nЭкипировка:\n"
+                     + "".join(f"  {k}: {v}\n" for k, v in equip.items()))
+            moves = self._moves_of(m.get("id"))
+            if moves:
+                text += "\nПеремещения (moves):\n"
+                for mv in moves:
+                    text += (f"  {mv.get('action')} → {tuple(mv['position'])}, "
+                             f"шагов {mv.get('steps')}/{mv.get('requested')}, "
+                             f"{'выполнено' if mv.get('completed') else 'не выполнено'}"
+                             f"{'' if mv.get('alive', True) else ', погибла'}\n")
+                    if mv.get("reason"):
+                        text += f"  причина: {mv['reason']}\n"
+            return text
+        if kind == "bag":
+            return ("Сумка с добычей\n"
+                    f"позиция: {tuple(obj['position'])}\n"
+                    f"сыр: {obj.get('cheese', 0)}\n"
+                    f"монеты: {obj.get('coins', 0)}\n"
+                    f"доспех: {obj.get('armor', 0)}\n"
+                    f"пояс: {obj.get('belt', 0)}\n"
+                    f"ботинки: {obj.get('boots', 0)}\n")
+        if kind == "trap":
+            return ("Ловушка\n"
+                    f"позиция: {tuple(obj['position'])}\n"
+                    f"тип: {obj.get('type')}\n"
+                    f"активна: {'да' if obj.get('active') else 'нет'}\n"
+                    f"направление: {obj.get('facing')}\n")
+        if kind == "trapEvent":
+            return ("Событие ловушки\n"
+                    f"позиция: {tuple(obj['position'])}\n"
+                    f"тип: {obj.get('type')}\n"
+                    f"мышь: {obj.get('mouseId')}\n")
+        if kind == "cheese":
+            amount = obj[2] if len(obj) > 2 else 1
+            return f"Сыр на полу\nпозиция: {tuple(obj[:2])}\nколичество: {amount}\n"
+        if kind == "coins":
+            amount = obj[2] if len(obj) > 2 else 1
+            return f"Монеты на полу\nпозиция: {tuple(obj[:2])}\nколичество: {amount}\n"
+        if kind in EQUIP_KINDS:
+            return (f"{EQUIP_KINDS[kind][2].capitalize()} на полу\n"
+                    f"позиция: {tuple(obj)}\n")
+        return str(obj)
+
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_MAP
+    MapViewer(path).mainloop()
