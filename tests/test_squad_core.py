@@ -21,7 +21,8 @@ def _mouse(mid, x, y, facing="right", speed=5, hp=100, coins=0, cheese=0):
 def _arena(mice, cells=_CORRIDOR, walls=(), turn=1, round_id="r1", size=(41, 11),
            evacuation=(_EXIT,), moves=()):
     return ArenaResponse.model_validate({
-        "roundId": round_id, "turnNo": turn, "nextTurnIn": 1.5, "size": list(size),
+        "roundId": round_id, "turnNo": turn, "nextTurnIn": 1.5,
+        "size": list(size) if size is not None else None,
         "mice": mice, "cells": [list(c) for c in cells], "walls": [list(w) for w in walls],
         "evacuationCells": [list(c) for c in evacuation], "moves": list(moves),
     })
@@ -116,16 +117,18 @@ def test_role_stickiness_and_respawn():
     assert roles == ["adc", "carrier", "carrier", "scout", "tank"]
 
 
-def test_ten_mice_two_groups():
+def test_fourteen_mice_two_groups():
     strategy, amap = SquadStrategy(), ArenaMap()
-    mice = [_mouse(f"m{i:02d}", i, 5) for i in range(10)]
+    mice = [_mouse(f"m{i:02d}", i, 5) for i in range(14)]
     _advance(strategy, amap, _arena(mice))
     groups = {}
     for mid, g in strategy._groups.items():
         groups.setdefault(g, []).append(strategy._roles[mid])
     assert len(groups) == 2
     for roles in groups.values():
-        assert sorted(r.value for r in roles) == ["adc", "carrier", "carrier", "scout", "tank"]
+        assert sorted(r.value for r in roles) == [
+            "adc", "carrier", "carrier", "carrier", "carrier", "scout", "tank",
+        ]
 
 
 def test_scout_death_promotes_and_resets_trail():
@@ -228,3 +231,53 @@ def test_blocked_learning():
     assert Coordinate(6, 5) in strategy._blocked
     for c in cmds2:
         assert Coordinate(6, 5) not in c.path
+
+
+_FORK_CELLS = (
+    [(x, 10) for x in range(10, 21)]      # horizontal arm
+    + [(20, y) for y in range(5, 11)]     # right vertical arm
+    + [(x, 5) for x in range(15, 21)]     # top arm to the exit
+    + [(15, y) for y in range(5, 11)]     # left vertical arm
+)
+_FORK_MICE = [_mouse("m0", 15, 10, facing="up"), _mouse("m1", 14, 10),
+              _mouse("m2", 13, 10), _mouse("m3", 12, 10), _mouse("m4", 11, 10)]
+
+
+def test_gradient_center_tie_break():
+    # At (15,10) both (16,10) and (15,9) are one step closer to the exit (20,5).
+    # Facing "up" prefers (15,9), but the center (20,20) is nearer to (16,10):
+    # the center tie-break must win over facing.
+    strategy, amap = SquadStrategy(), ArenaMap()
+    arena = _arena(_FORK_MICE, cells=_FORK_CELLS, size=(41, 41), evacuation=((20, 5),))
+    cmds, _ = _advance(strategy, amap, arena)
+    scout = next(c for c in cmds if c.mouse_id == "m0")
+    assert scout.path and scout.path[0] == Coordinate(16, 10)
+
+
+def test_gradient_unknown_size_keeps_facing():
+    # Same fork without map size: no center known, facing stays the first tie-break.
+    strategy, amap = SquadStrategy(), ArenaMap()
+    arena = _arena(_FORK_MICE, cells=_FORK_CELLS, size=None, evacuation=((20, 5),))
+    cmds, _ = _advance(strategy, amap, arena)
+    scout = next(c for c in cmds if c.mouse_id == "m0")
+    assert scout.path and scout.path[0] == Coordinate(15, 9)
+
+
+def test_frontier_center_tie_break():
+    # Scout on the pseudo-source (20,20); three corridor ends are equally far
+    # (field 6, dist 6). The sideways frontier (19,26) is nearer to the center
+    # than the straight ends (13,20)/(27,20)/(20,27): center must win the tie.
+    strategy, amap = SquadStrategy(), ArenaMap()
+    cells = ([(x, 20) for x in range(14, 27)] + [(20, y) for y in range(21, 27)])
+    walls = (
+        [(x, 19) for x in range(14, 27)]
+        + [(x, 21) for x in range(14, 20)] + [(x, 21) for x in range(21, 27)]
+        + [(19, y) for y in range(22, 26)] + [(21, y) for y in range(22, 26)]
+    )
+    mice = [_mouse("m0", 20, 20), _mouse("m1", 18, 20), _mouse("m2", 17, 20),
+            _mouse("m3", 16, 20), _mouse("m4", 15, 20)]
+    arena = _arena(mice, cells=cells, walls=walls, evacuation=(), size=(41, 41))
+    cmds, _ = _advance(strategy, amap, arena)
+    scout = next(c for c in cmds if c.mouse_id == "m0")
+    assert scout.path and scout.path[0] == Coordinate(20, 21)
+    assert strategy._frontier_targets[0] == Coordinate(19, 26)

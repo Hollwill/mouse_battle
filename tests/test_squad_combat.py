@@ -55,7 +55,7 @@ def test_tank_dashes_nearest_visible_enemy():
     assert c.path[-1] == Coordinate(8, 5)
     assert c.path[-2] == Coordinate(7, 5)
     assert not c.boost
-    validate_dash(Coordinate(0, 5), c.path, "right", 8)
+    validate_dash(Coordinate(0, 5), c.path, "right", 11)
 
 
 def test_adc_targets_lowest_hp():
@@ -98,8 +98,8 @@ def test_facing_mismatch_turns_then_dashes():
 
 
 def test_boost_only_when_out_of_base_range():
-    enemy = _enemy("e1", 10, 5, facing="up", hp=100, seen_by=["m4"])
-    # approach (9,5) is 9 steps from tank (0,5): > base 8, <= boost 11.
+    enemy = _enemy("e1", 13, 5, facing="up", hp=100, seen_by=["m4"])
+    # approach (12,5) is 12 steps from tank (0,5): > base 11, <= boost 14.
     _, cmds = _decide(_arena(_squad(m4={"cheese": 1}), [enemy]))
     assert cmds["m4"].target == "e1" and cmds["m4"].boost
     # No cheese: out of base range, no dash at all.
@@ -108,8 +108,9 @@ def test_boost_only_when_out_of_base_range():
 
 
 def test_boots_extend_base_range():
-    enemy = _enemy("e1", 10, 5, facing="up", hp=100, seen_by=["m4"])
-    _, cmds = _decide(_arena(_squad(m4={"boots": 1}), [enemy]))  # base 10, no cheese
+    enemy = _enemy("e1", 13, 5, facing="up", hp=100, seen_by=["m4"])
+    # 12 steps > base 11, but boots give base 13 — dash without cheese.
+    _, cmds = _decide(_arena(_squad(m4={"boots": 1}), [enemy]))
     assert cmds["m4"].target == "e1" and not cmds["m4"].boost
 
 

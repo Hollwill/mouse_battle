@@ -11,12 +11,14 @@
 с суффиксом _death или _round_end.
 Координаты клетки под курсором показываются в правой панели.
 При обновлении данных вид карты не сдвигается; смена раунда сбрасывает вид.
-Миникарта в левом нижнем углу — вся карта с крупными маркерами мышей;
-жёлтая рамка на ней — текущая область просмотра.
+Миникарта в левом нижнем углу — всё поле раунда с подписью размера и нумерованными
+маркерами мышей; её геометрия фиксируется на раунд; жёлтая рамка — область просмотра.
+Зелёная метка «Э» на карте и миникарте — примерный выход для эвакуации (центр поля).
 Слева — журнал событий команды из /api/logs.
 
 Поддерживаемые элементы: cells, walls, visibleCells, visibleWalls, mice, enemy, cheese, coins,
-boots, belts, armors, caps, bags, traps, trapEvents, moves, remembered.
+boots, belts, armors, caps, bags, traps, trapMemory, trapEvents, moves, walkedPaths,
+mouseNumbers, remembered, roles, deadEnds.
 """
 
 import json
@@ -47,6 +49,20 @@ EQUIP_KINDS = {
     "caps": ("К", "#8e44ad", "кепка"),
 }
 
+# роль из снимка (ключ roles) -> (буква рядом с номером мыши, русское название)
+ROLE_NAMES = {"scout": "разведчик", "carrier": "грузчик", "tank": "танк", "adc": "стрелок"}
+ROLE_LETTERS = {"scout": "Р", "carrier": "Г", "tank": "Т", "adc": "С"}
+
+# тип ловушки -> (буква на значке, цвет, русское название)
+TRAP_STYLES = {
+    "ball": ("Ш", "#e67e22", "шар"),
+    "hatch": ("Л", "#795548", "люк"),
+    "teleport": ("Т", "#9b59b6", "телепорт"),
+    "unknown": ("!", "#e74c3c", "неизвестная ловушка"),
+}
+TRAP_INACTIVE_COLOR = "#9e9e9e"
+TRAP_REACTIVATION_DELAY = 6  # цикл N+6 (src/domain/traps.py); viewer standalone — формула дублируется сознательно
+
 AUTO_REFRESH_MS = 500
 RETRY_MS = 100
 NOTICE_MS = 3000
@@ -56,16 +72,20 @@ DRAG_THRESHOLD_PX = 3
 MINIMAP_SIZE = 180  # габарит миникарты, px
 MINIMAP_MARGIN = 10
 MINIMAP_STIPPLE = "gray75"  # лёгкая прозрачность: Tk не умеет альфу элементов
+MINIMAP_FIELD = "#32324c"  # фон миникарты: неразведанная часть поля
 CURSOR_IDLE = "Курсор: —"
 
 BG = "#1e1e2e"
 FLOOR = "#ffffff"
 REMEMBERED_FLOOR = "#aeb3bd"
+DEAD_END_FLOOR = "#e8a0a0"  # тупиковые клетки (R60): красноватый для видимых
+DEAD_END_REMEMBERED = "#a06868"  # тупиковые клетки: тусклее для запомненных
 FLOOR_LINE = "#c8c8d0"
 WALL = "#000000"
 REMEMBERED_WALL = "#494d59"
 WALL_EDGE = "#000000"
 TEXT = "#e0e0e8"
+EXIT_COLOR = "#00e676"  # примерный выход для эвакуации (центр поля)
 
 class MapViewer(tk.Tk):
     def __init__(self, path: Path):
@@ -83,6 +103,8 @@ class MapViewer(tk.Tk):
         self.zoom = 1.0  # множитель к размеру «вписать карту в окно»
         self.pan_x = self.pan_y = 0.0  # сдвиг карты в пикселях
         self._view = None  # (x0, y0, cols, rows, size, ox, oy) последней отрисовки
+        self._minimap_round = None  # roundId, для которого зафиксирована миникарта
+        self._minimap_bounds = None  # (x0, y0, x1, y1) границ миникарты на раунд
         self._drag_start = None  # (x, y, pan_x, pan_y) на момент нажатия
         self._drag_moved = False
         self._notice = None  # временное сообщение в статусе
@@ -265,9 +287,15 @@ class MapViewer(tk.Tk):
         self._list_entries = ([("mouse", m) for m in d.get("mice", [])]
                               + [("enemy", e) for e in d.get("enemy", [])])
         self.mouse_list.delete(0, "end")
-        for kind, m in self._list_entries:
+        for i, (kind, m) in enumerate(self._list_entries):
             x, y = m["position"]
-            name = "Мышь" if kind == "mouse" else "Враг"
+            if kind == "mouse":
+                name = f"Мышь {self._mouse_number(m, i)}"
+                role = self._role_of(m["id"])
+                if role:
+                    name += f" · {ROLE_NAMES.get(role, role)}"
+            else:
+                name = "Враг"
             self.mouse_list.insert("end", f"{name}  ({x}, {y})  hp {m['hp']}")
         self.selected = self._find_previous(prev_selection)
         if self.selected and self.selected[0] in ("mouse", "enemy"):
@@ -336,7 +364,7 @@ class MapViewer(tk.Tk):
             return obj["field"], entity_id if entity_id is not None else tuple(obj["position"])
         if kind in ("mouse", "enemy"):
             return obj["id"]
-        if kind in ("bag", "trap", "trapEvent"):
+        if kind in ("bag", "trap", "trapEvent", "trapMemory"):
             return tuple(obj["position"])
         if kind in ("cheese", "coins"):
             return tuple(obj[:2])
@@ -353,9 +381,26 @@ class MapViewer(tk.Tk):
                 return kind, candidate
         return None
 
+    def _mouse_number(self, m, index):
+        # стабильный номер из снимка; старые снимки без mouseNumbers — позиционный
+        return self.data.get("mouseNumbers", {}).get(m.get("id"), index + 1)
+
     def _actor_color(self, kind, obj):
         actors = self.data.get("mice", []) if kind == "mouse" else self.data.get("enemy", [])
-        return MOUSE_COLORS[actors.index(obj) % len(MOUSE_COLORS)]
+        index = actors.index(obj)
+        if kind == "mouse":
+            index = self._mouse_number(obj, index) - 1
+        return MOUSE_COLORS[index % len(MOUSE_COLORS)]
+
+    def _role_of(self, mouse_id):
+        return self.data.get("roles", {}).get(mouse_id)
+
+    def _exit_center(self):
+        # По правилам выход в центре поля: size // 2 (как ArenaMap.exit_center).
+        size = self.data.get("size")
+        if not size:
+            return None
+        return size[0] // 2, size[1] // 2
 
     def _moves_of(self, mouse_id):
         return [mv for mv in self.data.get("moves", []) if mv.get("mouseId") == mouse_id]
@@ -369,11 +414,16 @@ class MapViewer(tk.Tk):
                   + [m["position"] for m in d.get("enemy", [])]
                   + [b["position"] for b in d.get("bags", [])]
                   + [t["position"] for t in d.get("traps", [])]
+                  + [t["position"] for t in d.get("trapMemory", [])]
                   + [t["position"] for t in d.get("trapEvents", [])]
                   + [mv["position"] for mv in d.get("moves", [])]
+                  + [p for path in d.get("walkedPaths", {}).values() for p in path]
                   + [p[:2] for key in ("cheese", "coins") for p in d.get(key, [])]
                   + [p for key in EQUIP_KINDS for p in d.get(key, [])]
                   + [obj["position"] for obj in self._objects_of("remembered")])
+        center = self._exit_center()
+        if center is not None:
+            points.append(center)  # выход виден во вписанном виде даже вдали от разведки
         if not points:
             return None
         xs, ys = zip(*points)
@@ -421,12 +471,20 @@ class MapViewer(tk.Tk):
         walls = self.data.get("walls", [])
         visible_cells = {tuple(point) for point in self.data.get("visibleCells", cells)}
         visible_walls = {tuple(point) for point in self.data.get("visibleWalls", walls)}
+        dead_ends = {tuple(point) for point in self.data.get("deadEnds", [])}
         for x, y in cells:
-            fill = FLOOR if (x, y) in visible_cells else REMEMBERED_FLOOR
+            if (x, y) in dead_ends:
+                fill = DEAD_END_FLOOR if (x, y) in visible_cells else DEAD_END_REMEMBERED
+            else:
+                fill = FLOOR if (x, y) in visible_cells else REMEMBERED_FLOOR
             c.create_rectangle(*rect(x, y), fill=fill, outline=FLOOR_LINE)
         for x, y in walls:
             fill = WALL if (x, y) in visible_walls else REMEMBERED_WALL
             c.create_rectangle(*rect(x, y), fill=fill, outline=WALL_EDGE)
+
+        center = self._exit_center()
+        if center is not None:
+            self._draw_exit(center, rect, size)
 
         for ev in self.data.get("trapEvents", []):
             self._draw_trap_event(ev, rect, size)
@@ -439,6 +497,8 @@ class MapViewer(tk.Tk):
                 self._draw_equipment(key, pos, letter, color, rect, size)
         for bag in self.data.get("bags", []):
             self._draw_bag(bag, rect, size)
+        for entry in self.data.get("trapMemory", []):
+            self._draw_trap_memory(entry, rect, size)
         for trap in self.data.get("traps", []):
             self._draw_trap(trap, rect, size)
 
@@ -450,65 +510,112 @@ class MapViewer(tk.Tk):
         self._draw_remembered(rect, size)
         self._draw_minimap(w, h, bounds, visible_cells, visible_walls)
 
+    def _minimap_extent(self, bounds):
+        # Геометрия миникарты фиксирована на раунд: всё поле из size,
+        # а без size — границы первого снимка раунда.
+        round_id = self.data.get("roundId")
+        if self._minimap_bounds is None or self._minimap_round != round_id:
+            size = self.data.get("size")
+            self._minimap_bounds = (0, 0, size[0] - 1, size[1] - 1) if size else bounds
+            self._minimap_round = round_id
+        return self._minimap_bounds
+
     def _draw_minimap(self, w, h, bounds, visible_cells, visible_walls):
         c = self.canvas
         box = min(MINIMAP_SIZE, w / 3, h / 3)
         if box < 60:
             return
-        x0, y0, x1, y1 = bounds
+        x0, y0, x1, y1 = self._minimap_extent(bounds)
         cols, rows = x1 - x0 + 1, y1 - y0 + 1
         pad = 6
         scale = min((box - 2 * pad) / cols, (box - 2 * pad) / rows)
         mw, mh = cols * scale, rows * scale
         left, top = MINIMAP_MARGIN, h - MINIMAP_MARGIN - mh - 2 * pad
         c.create_rectangle(left, top, left + mw + 2 * pad, top + mh + 2 * pad,
-                           fill=BG, outline="#50507a", stipple=MINIMAP_STIPPLE)
+                           fill=MINIMAP_FIELD, outline="#50507a", stipple=MINIMAP_STIPPLE)
+        c.create_text(left, top - 4, anchor="sw", text=f"Поле {cols}×{rows}",
+                      fill=TEXT, font=("Helvetica", 10))
         ox, oy = left + pad, top + pad
 
         def mrect(x, y):
             px, py = ox + (x - x0) * scale, oy + (y - y0) * scale
             return px, py, px + scale, py + scale
 
+        def inside(x, y):
+            return x0 <= x <= x1 and y0 <= y <= y1
+
+        dead_ends = {tuple(point) for point in self.data.get("deadEnds", [])}
         for x, y in self.data.get("cells", []):
-            fill = FLOOR if (x, y) in visible_cells else REMEMBERED_FLOOR
+            if not inside(x, y):
+                continue
+            if (x, y) in dead_ends:
+                fill = DEAD_END_FLOOR if (x, y) in visible_cells else DEAD_END_REMEMBERED
+            else:
+                fill = FLOOR if (x, y) in visible_cells else REMEMBERED_FLOOR
             c.create_rectangle(*mrect(x, y), fill=fill, outline="",
                                stipple=MINIMAP_STIPPLE)
         for x, y in self.data.get("walls", []):
+            if not inside(x, y):
+                continue
             fill = WALL if (x, y) in visible_walls else REMEMBERED_WALL
             c.create_rectangle(*mrect(x, y), fill=fill, outline="",
                                stipple=MINIMAP_STIPPLE)
 
         # рамка текущей области просмотра основного вида
         size, vox, voy = self._view[4:]
-        u0, v0 = max(x0, x0 - vox / size), max(y0, y0 - voy / size)
-        u1 = min(x1 + 1, x0 + (w - vox) / size)
-        v1 = min(y1 + 1, y0 + (h - voy) / size)
+        bx0, by0 = self._view[:2]
+        u0, v0 = max(x0, bx0 - vox / size), max(y0, by0 - voy / size)
+        u1 = min(x1 + 1, bx0 + (w - vox) / size)
+        v1 = min(y1 + 1, by0 + (h - voy) / size)
         if u1 > u0 and v1 > v0:
             c.create_rectangle(ox + (u0 - x0) * scale, oy + (v0 - y0) * scale,
                                ox + (u1 - x0) * scale, oy + (v1 - y0) * scale,
                                outline="#f1c40f", width=2)
 
+        def marker_center(position):
+            # за замороженными границами маркер прижимаем к краю миникарты
+            x = min(max(position[0], x0), x1)
+            y = min(max(position[1], y0), y1)
+            px0, py0, px1, py1 = mrect(x, y)
+            return (px0 + px1) / 2, (py0 + py1) / 2
+
+        center = self._exit_center()
+        if center is not None:
+            cx, cy = marker_center(center)
+            r = 4
+            c.create_polygon(cx, cy - r, cx + r, cy, cx, cy + r, cx - r, cy,
+                             fill=EXIT_COLOR, outline="#ffffff")
+            c.create_text(cx + r + 2, cy, text="Э", anchor="w", fill=EXIT_COLOR,
+                            font=("Helvetica", 7, "bold"))
+
         for i, m in enumerate(self.data.get("enemy", [])):
-            px0, py0, px1, py1 = mrect(*m["position"])
-            cx, cy = (px0 + px1) / 2, (py0 + py1) / 2
-            r = scale * 0.35
+            cx, cy = marker_center(m["position"])
+            r = max(2.5, scale * 0.35)
             body = c.create_rectangle(cx - r, cy - r, cx + r, cy + r,
                                       fill=MOUSE_COLORS[i % len(MOUSE_COLORS)],
                                       outline="#c0392b")
             self._register_hit("enemy", m, body)
         for i, m in enumerate(self.data.get("mice", [])):
-            px0, py0, px1, py1 = mrect(*m["position"])
-            cx, cy = (px0 + px1) / 2, (py0 + py1) / 2
-            r = max(3.5, scale * 0.9)  # крупнее масштаба, чтобы мыши не терялись
+            cx, cy = marker_center(m["position"])
+            r = max(4.5, scale * 0.9)  # крупнее масштаба, чтобы мыши не терялись
+            number = self._mouse_number(m, i)
             body = c.create_oval(cx - r, cy - r, cx + r, cy + r,
-                                 fill=MOUSE_COLORS[i % len(MOUSE_COLORS)],
+                                 fill=MOUSE_COLORS[(number - 1) % len(MOUSE_COLORS)],
                                  outline="#2c3e50",
                                  width=2 if self._is_selected("mouse", m) else 1)
-            items = [body]
-            if r >= 4:
-                items.append(c.create_text(cx, cy, text=str(i + 1), fill="white",
-                                           font=("Helvetica", max(6, int(r)), "bold")))
-            self._register_hit("mouse", m, *items)
+            label = c.create_text(cx, cy, text=str(number), fill="white",
+                                  font=("Helvetica", max(6, int(r)), "bold"))
+            self._register_hit("mouse", m, body, label)
+
+    def _draw_exit(self, center, rect, size):
+        px0, py0, px1, py1 = rect(*center)
+        inset = size * 0.08
+        self.canvas.create_rectangle(px0 + inset, py0 + inset,
+                                     px1 - inset, py1 - inset,
+                                     outline=EXIT_COLOR, width=2, dash=(6, 3))
+        self.canvas.create_text((px0 + px1) / 2, (py0 + py1) / 2, text="Э",
+                                fill=EXIT_COLOR,
+                                font=("Helvetica", max(8, int(size * 0.4)), "bold"))
 
     def _draw_remembered(self, rect, size):
         labels = {"enemy": "В", "coins": "М", "cheese": "С", "bags": "Д", "traps": "Л"}
@@ -525,6 +632,11 @@ class MapViewer(tk.Tk):
                             and self._selection_key(*self.selected)
                             == self._selection_key("remembered", obj))
                 color = TEXT if selected else "#9ba0b6"
+                letter = labels.get(obj["field"], "?")
+                if obj["field"] == "traps":
+                    entity = obj["entity"]
+                    if isinstance(entity, dict) and entity.get("type") == "ball":
+                        letter = "Ш"
                 frame = self.canvas.create_rectangle(
                     left + width * 0.1, y0 + size * 0.25,
                     left + width * 0.9, y1 - size * 0.10,
@@ -532,7 +644,7 @@ class MapViewer(tk.Tk):
                 )
                 label = self.canvas.create_text(
                     left + width / 2, y0 + size * 0.575,
-                    text=labels.get(obj["field"], "?") + "?", fill=color,
+                    text=letter + "?", fill=color,
                     font=("Helvetica", max(6, int(min(width, size) * 0.24))),
                 )
                 self._register_hit("remembered", obj, frame, label)
@@ -543,14 +655,17 @@ class MapViewer(tk.Tk):
         px0, py0, px1, py1 = rect(x, y)
         cx, cy = (px0 + px1) / 2, (py0 + py1) / 2
         r = size * 0.30
-        color = MOUSE_COLORS[index % len(MOUSE_COLORS)]
+        color = self._actor_color(kind, m)
         selected = self._is_selected(kind, m)
 
         if kind == "mouse":
             body = c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color,
                                  outline="#2c3e50" if selected else BG,
                                  width=3 if selected else 1)
-            label_text = str(index + 1)
+            label_text = str(self._mouse_number(m, index))
+            role = self._role_of(m.get("id"))
+            if role:
+                label_text += ROLE_LETTERS.get(role, role[:1].upper())
         else:
             body = c.create_rectangle(cx - r, cy - r, cx + r, cy + r, fill=color,
                                       outline="#2c3e50" if selected else "#c0392b",
@@ -580,6 +695,13 @@ class MapViewer(tk.Tk):
                            else "#e74c3c", outline="")
 
     def _draw_moves(self, m, kind, rect, size):
+        path = (self.data.get("walkedPaths", {}).get(m.get("id"))
+                if kind == "mouse" else m.get("walked"))
+        if path:
+            self._draw_walked_path(m, kind, path, rect, size)
+            return
+        if kind != "mouse":
+            return  # врагу без walked линия не рисуется
         for mv in self._moves_of(m.get("id")):
             if mv["position"] == m["position"]:
                 continue
@@ -593,6 +715,20 @@ class MapViewer(tk.Tk):
                 fill=self._actor_color(kind, m), width=2, dash=(6, 4),
                 arrow="last", arrowshape=(size * 0.2, size * 0.25, size * 0.08))
             self._register_hit(kind, m, line)
+
+    def _draw_walked_path(self, m, kind, path, rect, size):
+        points = []
+        for x, y in path:
+            px0, py0, px1, py1 = rect(x, y)
+            points.extend(((px0 + px1) / 2, (py0 + py1) / 2))
+        if len(points) < 4:
+            return  # одна клетка — линию рисовать не из чего
+        # stipple — механизм бледности: Tk не умеет альфу элементов
+        line = self.canvas.create_line(
+            *points, fill=self._actor_color(kind, m), width=2, dash=(6, 4),
+            stipple="gray50", arrow="last",
+            arrowshape=(size * 0.2, size * 0.25, size * 0.08))
+        self._register_hit(kind, m, line)
 
     def _draw_cheese(self, entry, rect, size):
         x, y = entry[:2]
@@ -654,13 +790,67 @@ class MapViewer(tk.Tk):
         px0, py0, px1, py1 = rect(x, y)
         cx, cy = px1 - size * 0.20, py0 + size * 0.28
         h = size * 0.13
-        active = trap.get("active", True)
-        color = "#e74c3c" if active else "#9e9e9e"
-        tri = self.canvas.create_polygon(cx, cy - h, cx - h, cy + h, cx + h, cy + h,
-                                         fill=color, outline="#7b241c" if active else "#616161")
-        mark = self.canvas.create_text(cx, cy + h * 0.25, text="!", fill="white",
+        trap_type = trap.get("type", "ball")
+        if trap_type != "ball":
+            self._draw_stationary_trap("trap", trap, trap_type, True, cx, cy, h)
+            return
+        letter, color, _name = TRAP_STYLES["ball"]
+        body = self.canvas.create_oval(cx - h, cy - h, cx + h, cy + h,
+                                       fill=color, outline="#af601a")
+        items = [body]
+        dx, dy = FACING_VECTORS.get(trap.get("facing"), (0, 0))
+        if dx or dy:
+            tip = (cx + dx * h * 1.9, cy + dy * h * 1.9)
+            base = (cx + dx * h * 0.9, cy + dy * h * 0.9)
+            perp = (-dy, dx)
+            p1 = (base[0] + perp[0] * h * 0.5, base[1] + perp[1] * h * 0.5)
+            p2 = (base[0] - perp[0] * h * 0.5, base[1] - perp[1] * h * 0.5)
+            items.append(self.canvas.create_polygon(tip, p1, p2, fill=color))
+        mark = self.canvas.create_text(cx, cy, text=letter, fill="white",
                                        font=("Helvetica", max(6, int(h * 1.1)), "bold"))
-        self._register_hit("trap", trap, tri, mark)
+        self._register_hit("trap", trap, *items, mark)
+
+    def _draw_trap_memory(self, entry, rect, size):
+        x, y = entry["position"]
+        px0, py0, px1, py1 = rect(x, y)
+        cx, cy = px1 - size * 0.20, py0 + size * 0.28
+        h = size * 0.13
+        fired = entry.get("firedTurn", 0)
+        active = self.data.get("turnNo", 0) >= fired + TRAP_REACTIVATION_DELAY
+        self._draw_stationary_trap("trapMemory", entry, entry.get("type", "unknown"),
+                                   active, cx, cy, h)
+
+    def _draw_stationary_trap(self, kind, obj, trap_type, active, cx, cy, h):
+        letter, color, _name = TRAP_STYLES.get(trap_type, TRAP_STYLES["unknown"])
+        if not active:
+            color = TRAP_INACTIVE_COLOR
+        items = []
+        text_color = "white"
+        dy_text = 0.0
+        if trap_type == "hatch":
+            items.append(self.canvas.create_rectangle(cx - h, cy - h, cx + h, cy + h,
+                                                      fill=color, outline="#3e2723"))
+            grid = max(1, h * 0.12)
+            for offset in (-h / 3, h / 3):
+                items.append(self.canvas.create_line(cx + offset, cy - h, cx + offset, cy + h,
+                                                     fill="#3e2723", width=grid))
+                items.append(self.canvas.create_line(cx - h, cy + offset, cx + h, cy + offset,
+                                                     fill="#3e2723", width=grid))
+        elif trap_type == "teleport":
+            ring = max(1, h * 0.22)
+            items.append(self.canvas.create_oval(cx - h, cy - h, cx + h, cy + h,
+                                                 outline=color, width=ring))
+            items.append(self.canvas.create_oval(cx - h * 0.62, cy - h * 0.62,
+                                                 cx + h * 0.62, cy + h * 0.62,
+                                                 outline=color, width=ring))
+            text_color = color
+        else:
+            items.append(self.canvas.create_polygon(cx, cy - h, cx - h, cy + h, cx + h, cy + h,
+                                                    fill=color, outline="#616161"))
+            dy_text = h * 0.25
+        mark = self.canvas.create_text(cx, cy + dy_text, text=letter, fill=text_color,
+                                       font=("Helvetica", max(6, int(h * 1.1)), "bold"))
+        self._register_hit(kind, obj, *items, mark)
 
     def _draw_trap_event(self, ev, rect, size):
         x, y = ev["position"]
@@ -784,7 +974,11 @@ class MapViewer(tk.Tk):
             m = obj
             pocket = m.get("pocket") or {}
             equip = m.get("equipment") or {}
-            text = (f"{'Своя мышь' if kind == 'mouse' else 'Вражеская мышь'}\n"
+            header = "Своя мышь" if kind == "mouse" else "Вражеская мышь"
+            role = self._role_of(m["id"]) if kind == "mouse" else None
+            if role:
+                header += f" · {ROLE_NAMES.get(role, role)}"
+            text = (f"{header}\n"
                     f"id: {m['id']}\n"
                     f"позиция: {tuple(m['position'])}\n"
                     f"направление: {m.get('facing')}\n"
@@ -817,11 +1011,21 @@ class MapViewer(tk.Tk):
                     f"пояс: {obj.get('belt', 0)}\n"
                     f"ботинки: {obj.get('boots', 0)}\n")
         if kind == "trap":
-            return ("Ловушка\n"
+            trap_type = obj.get("type", "ball")
+            name = TRAP_STYLES.get(trap_type, TRAP_STYLES["unknown"])[2]
+            return (f"Ловушка: {name}\n"
                     f"позиция: {tuple(obj['position'])}\n"
-                    f"тип: {obj.get('type')}\n"
-                    f"активна: {'да' if obj.get('active') else 'нет'}\n"
+                    f"активна: да\n"
                     f"направление: {obj.get('facing')}\n")
+        if kind == "trapMemory":
+            trap_type = obj.get("type", "unknown")
+            name = TRAP_STYLES.get(trap_type, TRAP_STYLES["unknown"])[2]
+            fired = obj.get("firedTurn", 0)
+            active = self.data.get("turnNo", 0) >= fired + TRAP_REACTIVATION_DELAY
+            return (f"Ловушка из памяти: {name}\n"
+                    f"позиция: {tuple(obj['position'])}\n"
+                    f"сработала на ходу: {fired}\n"
+                    f"активна: {'да' if active else 'нет'}\n")
         if kind == "trapEvent":
             return ("Событие ловушки\n"
                     f"позиция: {tuple(obj['position'])}\n"

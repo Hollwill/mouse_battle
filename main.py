@@ -49,7 +49,14 @@ def run_loop(client: DatsEscapeClient, strategy: Strategy) -> None:
                 last_paths = {}
                 last_starts = {}
             snapshot = arena_map.update(arena, last_paths, last_starts)
+            walked = _walked_paths(arena, last_paths, last_starts)
+            if walked:
+                snapshot["walkedPaths"] = walked
             commands = strategy.decide(arena, arena_map)
+            roles = strategy.roles
+            live_roles = {m.id: roles[m.id] for m in arena.mice if m.id in roles}
+            if live_roles:
+                snapshot["roles"] = live_roles
             recall = strategy.recall_requested
             if commands or recall:
                 _send_commands(client, arena, commands, recall)
@@ -62,6 +69,9 @@ def run_loop(client: DatsEscapeClient, strategy: Strategy) -> None:
             }
             snapshot.update(mouse_logs.update(arena.round_id))
             arena_map.absorb_logs(mouse_logs.entries, arena.turn_no - 1)
+            trap_records = arena_map.trap_memory_records()
+            if trap_records:
+                snapshot["trapMemory"] = trap_records
             write_map_snapshot(MAP_PATH, snapshot)
             logger.info(
                 "Раунд %s, ход %d | мышей %d, видимых соперников %d, "
@@ -77,6 +87,36 @@ def run_loop(client: DatsEscapeClient, strategy: Strategy) -> None:
             last_turn = turn
 
         time.sleep(max(0.1, arena.next_turn_in - (time.monotonic() - received_at)))
+
+
+def _walked_paths(
+    arena: ArenaResponse,
+    last_paths: dict[str, tuple[Coordinate, ...]],
+    last_starts: dict[str, Coordinate],
+) -> dict[str, list[list[int]]]:
+    """Пути прошлого хода из отправленных команд — до их переприсвоения.
+
+    Рывок определяется по серверному action: замыкающая клетка цели
+    в пройденный путь не входит.
+    """
+    live = {mouse.id for mouse in arena.mice}
+    walked: dict[str, list[list[int]]] = {}
+    for move in arena.moves:
+        if move.steps <= 0 or move.mouse_id not in live:
+            continue
+        path = last_paths.get(move.mouse_id)
+        if not path:
+            continue
+        executed = path[:-1] if move.action == "dash" else path
+        cells = executed[: move.steps]
+        if not cells:
+            continue
+        pairs = [list(cell.as_pair()) for cell in cells]
+        start = last_starts.get(move.mouse_id)
+        if start is not None:
+            pairs.insert(0, list(start.as_pair()))
+        walked[move.mouse_id] = pairs
+    return walked
 
 
 def _send_commands(

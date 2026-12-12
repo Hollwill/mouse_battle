@@ -13,7 +13,7 @@ from src.strategies.pathfinding import (
     scan_facing as _scan_facing,
 )
 
-_BASE_SPEED = 5
+_BASE_SPEED = 8
 _COIN_CAPACITY = 5  # базовый карман; пояс даёт +2, но equipment пока нетипизирован
 _SPREAD_WEIGHT = 4  # насколько важнее разойтись, чем сократить путь до границы
 
